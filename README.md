@@ -372,7 +372,12 @@ sequenceDiagram
 
 #### Referenced reports, output contracts, and reuse
 
-Every node prompt includes the report protocol. For a substantial result, call
+Every node prompt includes the report protocol.
+`flow_checkpoint` and `flow_continue` (and their HTTP routes) return a compact
+ack: `runId`, `status`, `nodeId`, `attempt` when known, `next` (ready nodes,
+`flow_continue` only), and `stop`/`block` when present. Use `flow_inspect` or
+`flow_audit` for the full run state.
+For a substantial result, call
 `flow_report_write` with the current `runId`, `nodeId`, and complete JSON report.
 Put the returned `reportPath` and `reportSha256` beside a concise `summary` in
 `receipt.output`. A report-backed output is limited to 8 KiB; the full report

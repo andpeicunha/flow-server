@@ -7,6 +7,17 @@ import { validateOutput } from "../core/output-schema.js";
 import { hashSkillFile, locateSkill, resolveFlowSkills, skillMissingError } from "../core/skill-resolver.js";
 import { evaluateCondition, planFlowNext } from "./flow-scheduler.js";
 
+// Compact acknowledgement for flow_checkpoint and flow_continue (flow_switch_runtime keeps its full response). Full state stays in flow_inspect/flow_audit.
+const ackRun = (run, { nodeId, attempt, next } = {}) => ({
+  runId: run.id, status: run.status,
+  ...(nodeId ? { nodeId } : {}),
+  ...(attempt !== undefined ? { attempt } : {}),
+  ...(next !== undefined ? { next } : {}),
+  ...(run.stop ? { stop: run.stop } : {}),
+  ...(run.block ? { block: { reason: run.block.reason, ...(run.block.nodeId ? { nodeId: run.block.nodeId } : {}), ...(run.block.details ? { details: run.block.details } : {}) } } : {})
+});
+const ackNext = (run, nodeId, next) => ackRun(run, { nodeId, attempt: next.find((item) => item.id === nodeId)?.attempt, next });
+
 const publicRun = ({ workspace, flowDefinition, fallbackExecutions, executionProfileSnapshot, retry, ...run }) => run;
 
 function predecessorsOf(flow, nodeId) {
@@ -479,7 +490,7 @@ export class RunService {
       run.status = transitionRun(run.status, "continue");
       await this.stateStore.writeRun(run);
       await this.recordDispatches(run, plannedRetry.nodes.filter((item) => item.id === nodeId));
-      return { ...publicRun(run), next: this.readyNodesWithAttempt(plannedRetry.nodes.filter((item) => item.id === nodeId), run) };
+      return ackNext(run, nodeId, this.readyNodesWithAttempt(plannedRetry.nodes.filter((item) => item.id === nodeId), run));
     }
     if (failures.length) {
       if (reviewedPredecessors !== true || typeof worktreeReview !== "string" || !worktreeReview.trim() || worktreeReview.length > 2000) {
@@ -495,7 +506,7 @@ export class RunService {
       const plannedRetry = planFlowNext(resumed.flowDefinition, resumed, receipts.filter((receipt) => receipt.nodeId !== failed.nodeId));
       if (plannedRetry.status !== "ready") throw new FlowError("BLOCK_NOT_RESOLVED", "The failed node is still not ready after the retry review.");
       await this.recordDispatches(resumed, plannedRetry.nodes);
-      return { ...publicRun(resumed), next: this.readyNodesWithAttempt(plannedRetry.nodes, resumed) };
+      return ackNext(resumed, failed.nodeId, this.readyNodesWithAttempt(plannedRetry.nodes, resumed));
     }
     const planned = planFlowNext(run.flowDefinition, run, receipts);
     if (planned.status === "blocked") throw new FlowError("BLOCK_NOT_RESOLVED", `The flow is still blocked: ${planned.reason}.`);
@@ -503,12 +514,13 @@ export class RunService {
     if (run.block.nodeId && planned.status === "ready" && !planned.nodes.some((node) => node.id === run.block.nodeId)) {
       throw new FlowError("BLOCK_NODE_NOT_READY", "The pending node is not ready. Inspect its dependencies before continuing.");
     }
+    const blockedNodeId = run.block.nodeId;
     run.blockHistory = [...(run.blockHistory ?? []), { ...run.block, resolution: reason.trim(), resolvedAt: this.now() }];
     delete run.block;
     run.status = transitionRun(run.status, "continue");
     await this.stateStore.writeRun(run);
     if (planned.status === "ready") await this.recordDispatches(run, planned.nodes);
-    return { ...publicRun(run), next: planned.status === "ready" ? planned.nodes : [] };
+    return ackNext(run, blockedNodeId, planned.status === "ready" ? this.readyNodesWithAttempt(planned.nodes, run) : []);
   }
 
   // Server-owned delivery time per (node, attempt), first record wins. Tolerates stores without dispatch support.
@@ -631,7 +643,7 @@ export class RunService {
       run.block = { reason: "NODE_FAILED", nodeId: receipt.nodeId, recordedAt: this.now(), ...(details ? { details: details.slice(0, 2000) } : {}) };
     }
     if (receipt.status === "failed" || hadRetry) await this.stateStore.writeRun(run);
-    return publicRun(run);
+    return ackRun(run, { nodeId: receipt.nodeId, attempt: receipt.attempt ?? selectedExecution?.attempt });
   }
 
   validateReceiptEvidence(receipt) {
