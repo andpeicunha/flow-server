@@ -773,10 +773,6 @@ export class RunService {
         run.skillCapabilityWarnings[node.id] = node.skillWarnings;
         changed = true;
       }
-      if (!run.reportProtocolDelivered) {
-        run.reportProtocolDelivered = true; // The prompts planned above carried the protocol; later dispatches omit it.
-        changed = true;
-      }
       if (run.flowDefinition?.taskContext === "once" && !run.taskContextDelivered) {
         run.taskContextDelivered = true;
         changed = true;

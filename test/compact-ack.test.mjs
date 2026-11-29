@@ -97,7 +97,7 @@ test("a stop rule is reported by flow_next and kept in the run", async () => {
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test("report protocol is sent on the first dispatch of a run only", async () => {
+test("report protocol stays in every node prompt", async () => {
   const { directory, runService } = await fixture(flow());
   try {
     const run = await start(runService);
@@ -105,9 +105,7 @@ test("report protocol is sent on the first dispatch of a run only", async () => 
     assert.ok(first.nodes[0].prompt.includes(PROTOCOL));
     await runService.checkpoint(run.id, receipt(run.id, "first", { decision: "continue" }, { model: "gpt-x", effort: "low" }));
     const second = await runService.next(run.id);
-    assert.equal(second.nodes[0].id, "second");
-    assert.equal(second.nodes[0].prompt.includes(PROTOCOL), false);
-    assert.match(second.nodes[0].prompt, /Run ID: run_ack1\./);
+    assert.ok(second.nodes[0].prompt.includes(PROTOCOL));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -123,6 +121,5 @@ test("flow_inspect keeps the full run state", async () => {
     assert.equal(inspected.status, "running");
     assert.equal(inspected.task, "Inspect the feature");
     assert.equal(inspected.flowId, "ack");
-    assert.equal(inspected.reportProtocolDelivered, true);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
