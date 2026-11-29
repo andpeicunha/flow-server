@@ -33,6 +33,7 @@
     "executionHistory": { "type": "array", "items": { "type": "object" } },
     "stop": { "type": "object" },
     "taskContextDelivered": { "type": "boolean" },
+    "reportProtocolDelivered": { "type": "boolean" },
     "skillResolution": {
       "type": "object", "additionalProperties": false, "required": ["roots", "skills"],
       "properties": {

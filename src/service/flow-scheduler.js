@@ -69,7 +69,7 @@ function renderPrompt(template, run, receipts, flow) {
   const task = flow.taskContext === "once" && run.taskContextDelivered
     ? "The original task was supplied earlier in this run. Continue using that same task."
     : run.task ?? "";
-  const reportProtocol = "\n\n### Full report protocol\nFor a substantial result, call flow_report_write with this runId and nodeId and the complete JSON report. Put the returned reportPath and reportSha256 in receipt.output with a concise summary (up to 4 KiB). Keep report-referenced receipt output up to 8 KiB. Use flow_report_read only when a prior summary is insufficient. Short results may stay inline.";
+  const reportProtocol = run.reportProtocolDelivered ? "" : "\n\n### Full report protocol\nFor a substantial result, call flow_report_write with this runId and nodeId and the complete JSON report. Put the returned reportPath and reportSha256 in receipt.output with a concise summary (up to 4 KiB). Keep report-referenced receipt output up to 8 KiB. Use flow_report_read only when a prior summary is insufficient. Short results may stay inline.";
   return (template.replace(/\{\{\s*task\s*\}\}/g, task)
     .replace(/\{\{\s*context\s*\}\}/g, context)
     .replace(/\{\{\s*lastAnswer\s*\}\}/g, lastAnswer ? renderValue(promptOutputOf(lastAnswer)) : "")
