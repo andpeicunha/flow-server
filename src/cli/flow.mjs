@@ -2,11 +2,12 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolveStateDir } from "../core/state-dir.js";
+import { postLong } from "../core/local-http.js";
 
-const commands = new Set(["help", "list", "flows", "select", "start", "next", "lifecycle", "inspect", "retry-inspect", "block", "switch-runtime", "continue", "checkpoint", "audit", "review"]);
+const commands = new Set(["help", "list", "flows", "select", "start", "next", "lifecycle", "inspect", "retry-inspect", "block", "switch-runtime", "continue", "checkpoint", "run-script", "audit", "review"]);
 
 function usage() {
-  return "Usage: flow <help|flows|list|select|start|next|lifecycle|inspect|retry-inspect|block|switch-runtime|continue|checkpoint|audit|review> [options]";
+  return "Usage: flow <help|flows|list|select|start|next|lifecycle|inspect|retry-inspect|block|switch-runtime|continue|checkpoint|run-script|audit|review> [options]";
 }
 
 function help() {
@@ -14,6 +15,7 @@ function help() {
   flow inspect <run-id>
   flow retry-inspect <run-id> <node-id>
   flow next <run-id>
+  flow run-script <run-id> <node-id>
   flow block <run-id> <node-id> --reason "..." [--rate-limit]
   flow switch-runtime <run-id> <node-id> --execution-profile <id> --reason "..." --workspace <path> --worktree-review "..." --reviewed-predecessors
   flow continue <run-id> --reason "..." [--workspace <path> --worktree-review "..." --reviewed-predecessors] [--user-approval "<user text, only after retry limit>"]
@@ -150,6 +152,15 @@ async function main() {
       ...(values["--user-approval"] !== undefined ? { userApproval: values["--user-approval"] } : {})
     };
     return console.log(JSON.stringify(await request(client, `/v1/runs/${encodeURIComponent(runId)}/continue`, { method: "POST", body, mutate: true })));
+  }
+  if (command === "run-script") {
+    const runId = requireOption({ runId: positional[0] }, "runId");
+    const nodeId = requireOption({ nodeId: positional[1] ?? values["--node"] }, "nodeId");
+    const response = await postLong(`${client.endpoint}/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/script`, {
+      headers: { "content-type": "application/json", "x-flow-local-token": client.token, "idempotency-key": `flow-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}` }, body: {}
+    }).catch(() => { throw new Error("flow-service did not answer. Inspect the run before retrying; the script may still be running."); });
+    if (!response.ok) throw new Error(response.json?.error?.message || `flow-service returned ${response.status}.`);
+    return console.log(JSON.stringify(response.json));
   }
   if (command === "next") {
     return console.log(JSON.stringify(await request(client, `/v1/runs/${requireOption({ id: positional[0] }, "id")}/next`, { method: "POST", body: {}, mutate: true })));

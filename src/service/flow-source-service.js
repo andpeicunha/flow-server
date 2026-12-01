@@ -170,6 +170,7 @@ export class FlowSourceService {
     const mapper = executionProfile ?? execution;
     if (mapper) {
       for (const node of flowDefinition.nodes) {
+        if (node.script) continue; // deterministic nodes have no model, effort, runtime or fallback
         if (node.model && mapper.models) {
           if (!Object.hasOwn(mapper.models, node.model)) throw new FlowError("NODE_MODEL_UNMAPPED", `Node ${node.id} has no model mapping for this execution profile.`);
           node.model = mapper.models[node.model];

@@ -393,3 +393,101 @@ test("a concurrent second script gets SCRIPT_BUSY (409) while the first holds th
     assert.equal((await w.stateStore.listReceipts(second.id)).length, 0);
   } finally { await h.close(); await w.cleanup(); }
 });
+
+test("execution profiles and fallback do not erase the script marker and the receipt runtime matches nodeExecutions", async () => {
+  for (const execution of [
+    { defaultProfileId: "codexp", profiles: [{ id: "codexp", name: "Codex", runtime: "codex" }, { id: "claudep", name: "Claude", runtime: "claude" }] },
+    { runtime: "claude", fallback: { runtime: "codex", models: { "m/x": "openai/g" } } }
+  ]) {
+    const w = await world({ yaml: flowYaml().replace("agent: builder", "agent: builder\n    model: m/x"), extraConfig: { execution } });
+    try {
+      const run = await w.start();
+      const next = await w.runService.next(run.id);
+      assert.equal(next.nodes[0].kind, "script", JSON.stringify(execution));
+      for (const key of ["runtime", "executor", "model", "effort", "agent"]) assert.equal(Object.hasOwn(next.nodes[0], key), false, key);
+      assert.equal(next.nodes[0].attempt, 1);
+      assert.ok((await w.stateStore.readRun(run.id)).nodeExecutions.check);
+      await w.runService.runScript(run.id, "check");
+      const receipt = (await w.stateStore.listReceipts(run.id))[0];
+      assert.equal(receipt.runtime, (await w.stateStore.readRun(run.id)).nodeExecutions.check.runtime);
+      assert.equal(receipt.output.status, "pass");
+    } finally { await w.cleanup(); }
+  }
+});
+
+// ---- MCP, local client, CLI, OpenAPI ----
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
+import { LocalFlowClient } from "../src/mcp/local-client.js";
+import { callTool, tools } from "../src/mcp/server.js";
+
+const run = promisify(execFile);
+const flowCli = new URL("../src/cli/flow.mjs", import.meta.url).pathname;
+
+test("flow_run_script is a closed tool: only runId and nodeId, never commands", async () => {
+  const tool = tools.find((item) => item.name === "flow_run_script");
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["nodeId", "runId"]);
+  assert.deepEqual([...tool.inputSchema.required].sort(), ["nodeId", "runId"]);
+  const received = [];
+  const result = await callTool({ runScript: async (...args) => { received.push(args); return { ok: true }; } }, "flow_run_script", { runId: "run_a", nodeId: "check", argv: ["rm", "-rf", "/"], steps: [] });
+  assert.deepEqual(received, [["run_a", "check"]]);
+  assert.deepEqual(result.structuredContent, { ok: true });
+});
+
+test("the local client gives script requests their own budget and fails clearly when it runs out", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "script-client-"));
+  const seen = [];
+  const server = createServer((request, response) => {
+    seen.push({ url: request.url, token: request.headers["x-flow-local-token"], key: request.headers["idempotency-key"] });
+    setTimeout(() => { response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ runId: "run_a", script: { status: "pass" } })); }, 400);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    await writeFile(join(dir, "service.json"), JSON.stringify({ endpoint: `http://127.0.0.1:${server.address().port}` }));
+    await writeFile(join(dir, "service.token"), "t".repeat(32));
+    const patient = new LocalFlowClient({ stateDir: dir, scriptTimeoutMs: 5000 });
+    assert.ok(patient.scriptTimeoutMs >= 16 * 3600 * 1000 || new LocalFlowClient({ stateDir: dir }).scriptTimeoutMs >= 16 * 3600 * 1000);
+    assert.deepEqual(await patient.runScript("run_a", "check"), { runId: "run_a", script: { status: "pass" } });
+    assert.equal(seen[0].url, "/v1/runs/run_a/nodes/check/script");
+    assert.equal(seen[0].token, "t".repeat(32));
+    assert.ok(seen[0].key.length >= 16);
+    await assert.rejects(new LocalFlowClient({ stateDir: dir, scriptTimeoutMs: 100 }).runScript("run_a", "check"), { code: "MCP_SERVICE_UNAVAILABLE" });
+  } finally { await new Promise((resolve) => server.close(resolve)); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("MCP client and CLI run a script node end to end against the real service", async () => {
+  const w = await world();
+  const h = await http(w);
+  try {
+    const stateDir = await mkdtemp(join(tmpdir(), "script-cli-state-"));
+    await writeFile(join(stateDir, "service.json"), JSON.stringify({ endpoint: h.base }));
+    await writeFile(join(stateDir, "service.token"), h.headers["x-flow-local-token"]);
+    const first = await w.start();
+    await w.runService.next(first.id);
+    const viaMcp = await callTool(new LocalFlowClient({ stateDir }), "flow_run_script", { runId: first.id, nodeId: "check" });
+    assert.equal(viaMcp.isError, undefined);
+    assert.equal(viaMcp.structuredContent.script.status, "pass");
+    assert.equal(await w.count(), 1);
+    const second = await w.start();
+    await w.runService.next(second.id);
+    const { stdout } = await run(process.execPath, [flowCli, "run-script", second.id, "check", "--state-dir", stateDir]);
+    assert.equal(JSON.parse(stdout).script.status, "pass");
+    assert.equal(await w.count(), 2);
+    await assert.rejects(run(process.execPath, [flowCli, "run-script", second.id, "check", "--state-dir", stateDir]), (error) => /not ready|NODE_NOT_READY|ready/i.test(error.stderr));
+    await assert.rejects(run(process.execPath, [flowCli, "run-script", second.id, "--state-dir", stateDir]), (error) => /nodeId is required/.test(error.stderr));
+    await rm(stateDir, { recursive: true, force: true });
+  } finally { await h.close(); await w.cleanup(); }
+});
+
+test("the OpenAPI contract documents the script route with token, idempotency key and an empty body", async () => {
+  const api = JSON.parse(await readFile(new URL("../contracts/v1/openapi.json", import.meta.url), "utf8"));
+  const operation = api.paths["/v1/runs/{id}/nodes/{nodeId}/script"].post;
+  const refs = operation.parameters.map((parameter) => parameter.$ref).filter(Boolean);
+  assert.ok(refs.includes("#/components/parameters/LocalToken"));
+  assert.ok(refs.includes("#/components/parameters/IdempotencyKey"));
+  assert.equal(operation.requestBody.content["application/json"].schema.maxProperties, 0);
+  assert.ok(operation.responses["409"] && operation.responses["401"]);
+  assert.equal(api.paths["/v1/runs/{id}/nodes/{nodeId}/script"].get, undefined);
+});
