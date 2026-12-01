@@ -8,9 +8,26 @@ const identifier = /^[a-z][a-z0-9-]{0,62}$/;
 const nodeIdentifier = /^[a-z][a-z0-9_-]{0,62}$/;
 const safeText = (value, max = 64 * 1024) => typeof value === "string" && value.length <= max;
 const rootKeys = new Set(["schemaVersion", "id", "name", "title", "description", "keepAwake", "route", "routing", "stopWhen", "nodes", "taskContext"]);
-const nodeKeys = new Set(["id", "title", "after", "dependsOn", "agent", "role", "model", "retryModel", "effort", "variant", "executor", "skills", "mcps", "constraints", "prompt", "input", "output", "outputSchema", "when", "evidencePolicy", "timeout", "retry", "parallelSafe", "reusable", "skillToolSupport"]);
+const nodeKeys = new Set(["id", "title", "after", "dependsOn", "agent", "role", "model", "retryModel", "effort", "variant", "executor", "skills", "mcps", "constraints", "prompt", "input", "output", "outputSchema", "when", "evidencePolicy", "timeout", "retry", "parallelSafe", "reusable", "skillToolSupport", "script"]);
 const stopKeys = new Set(["step", "jsonPath", "equals", "notEquals", "in", "notIn", "status", "next", "mode"]);
 const whenKeys = new Set(["step", "jsonPath", "equals", "notEquals", "in", "notIn"]);
+const scriptNodeKeys = new Set(["id", "title", "after", "dependsOn", "when", "retry", "parallelSafe", "output", "evidencePolicy", "script"]);
+const captureKinds = new Set(["head", "diffHash", "untrackedHash"]);
+
+function validScript(script) {
+  if (!script || typeof script !== "object" || Array.isArray(script) || !exactKeys(script, new Set(["timeoutSec", "steps", "capture"]))) return false;
+  if (!Number.isInteger(script.timeoutSec) || script.timeoutSec < 1 || script.timeoutSec > 3600) return false;
+  if (!Array.isArray(script.steps) || script.steps.length < 1 || script.steps.length > 16) return false;
+  const ids = new Set();
+  for (const step of script.steps) {
+    if (!step || typeof step !== "object" || Array.isArray(step) || !exactKeys(step, new Set(["id", "argv"])) || !nodeIdentifier.test(step.id) || ids.has(step.id)) return false;
+    ids.add(step.id);
+    if (!Array.isArray(step.argv) || step.argv.length < 1 || step.argv.length > 64 || !step.argv.every((item) => typeof item === "string" && item.length > 0 && item.length <= 4096 && !item.includes("\0"))) return false;
+    if (step.argv[0].includes("/") || step.argv[0].includes("\\")) return false;
+  }
+  return script.capture === undefined || (Array.isArray(script.capture) && script.capture.length <= 3 && new Set(script.capture).size === script.capture.length && script.capture.every((kind) => captureKinds.has(kind)));
+}
+
 export const flowDocumentLimits = Object.freeze({ bytes: 256 * 1024, depth: 32, scalarLength: 64 * 1024, collectionLength: 2048, nodes: 256 });
 
 function fail(message = "Flow document does not match the v2 flow contract.") {
@@ -116,6 +133,7 @@ export function validateFlowDocument(input) {
         && exactKeys(node.skillToolSupport, new Set(["codex", "claude"]))
         && Object.values(node.skillToolSupport).every((value) => typeof value === "boolean")));
     if (!validNode || !validNodeExtensions || nodeIds.has(node?.id)) fail("Flow nodes must have unique IDs and valid agent, model, prompt, skill, condition, and dependency fields.");
+    if (node.script !== undefined && (version !== "v2" || !exactKeys(node, scriptNodeKeys) || !validScript(node.script))) fail(`Flow node ${node.id} has an invalid script node: v2 only, no agent fields or timeout, and a valid timeoutSec/steps/capture.`);
     nodeIds.add(node.id);
   }
 

@@ -1,0 +1,66 @@
+import { constants } from "node:fs";
+import { access, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, normalize } from "node:path";
+import { FlowError } from "./errors.js";
+
+const object = (value) => value && typeof value === "object" && !Array.isArray(value);
+const validArg = (value, max = 4096) => typeof value === "string" && value.length > 0 && value.length <= max && !value.includes("\0");
+export const validArgv0 = (value) => validArg(value, 256) && !value.includes("/") && !value.includes("\\");
+
+function validAbsoluteDir(path) {
+  return typeof path === "string" && path.length > 0 && path.length <= 4096 && isAbsolute(path) && !path.includes(":") && !path.includes("\0")
+    && !path.split("/").some((part) => part === ".." || part === ".") && normalize(path) === (path.length > 1 ? path.replace(/\/+$/, "") : path);
+}
+
+export function validScriptPolicy(policy) {
+  if (!object(policy) || !Object.keys(policy).every((key) => ["path", "allow"].includes(key))) return false;
+  const { path, allow } = policy;
+  if (!Array.isArray(path) || path.length < 1 || path.length > 16 || new Set(path).size !== path.length || !path.every(validAbsoluteDir)) return false;
+  if (!Array.isArray(allow) || allow.length < 1 || allow.length > 128) return false;
+  const seen = new Set();
+  for (const prefix of allow) {
+    if (!Array.isArray(prefix) || prefix.length < 1 || prefix.length > 16 || !validArgv0(prefix[0]) || !prefix.slice(1).every((item) => validArg(item, 256))) return false;
+    const key = JSON.stringify(prefix);
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
+const firstOperand = (argv) => argv.slice(1).find((item) => !item.startsWith("-"));
+
+// Fixed denylist: blocked even when the allowlist would match.
+function denied(argv) {
+  const [command] = argv;
+  const rest = argv.slice(1);
+  if (command === "git") return rest.some((item) => item === "-c" || item.startsWith("--config-env"));
+  if (command === "docker") return ["run", "exec"].includes(firstOperand(argv));
+  if (command === "sysctl") return rest.some((item) => item === "-w" || item === "--write" || /^-[a-zA-Z]*w/.test(item) || item.includes("="));
+  if (command === "npm") return ["exec", "x"].includes(firstOperand(argv));
+  if (command === "npx") return true;
+  return false;
+}
+
+export function assertScriptArgv(argv, policy) {
+  const fail = (message) => { throw new FlowError("SCRIPT_COMMAND_DENIED", message); };
+  if (!Array.isArray(argv) || argv.length < 1 || !argv.every((item) => validArg(item)) || !validArgv0(argv[0])) fail("Script argv must be a non-empty string array whose executable is a bare name.");
+  if (!policy || !validScriptPolicy(policy)) fail("The source has no valid policy.scripts.");
+  if (denied(argv)) fail(`Script command ${argv[0]} is blocked by the fixed denylist.`);
+  const allowed = policy.allow.some((prefix) => prefix.length <= argv.length && prefix.every((item, index) => item === argv[index]));
+  if (!allowed) fail(`Script command ${argv[0]} is not allowed by policy.scripts.allow.`);
+}
+
+// Resolves a bare executable name strictly inside policy.path (never cwd, never relative entries).
+export async function resolveScriptExecutable(name, policy) {
+  if (!validArgv0(name) || !policy?.path) throw new FlowError("SCRIPT_COMMAND_DENIED", "The executable cannot be resolved.");
+  for (const directory of policy.path) {
+    const candidate = join(directory, name);
+    try {
+      const info = await stat(candidate);
+      if (!info.isFile()) continue;
+      await access(candidate, constants.X_OK);
+      return await realpath(candidate).then(() => candidate);
+    } catch { /* try the next policy.path entry */ }
+  }
+  throw new FlowError("SCRIPT_SPAWN_FAILED", `Executable ${name} was not found in policy.scripts.path.`);
+}

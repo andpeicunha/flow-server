@@ -302,3 +302,30 @@ test("new runs reload policy and YAML while the existing run remains pinned", as
     } finally { await rm(config.slice(0, config.lastIndexOf("/")), { recursive: true, force: true }); }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("script policy is per source: A permits the flow, B and a source without policy reject it at resolve", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "flow-script-policy-"));
+  try {
+    const flowsA = join(directory, "a"); const flowsB = join(directory, "b"); const flowsC = join(directory, "c");
+    for (const dir of [flowsA, flowsB, flowsC]) {
+      await mkdir(dir);
+      await writeFile(join(dir, "s.yaml"), "schemaVersion: v2\nid: scripted\nnodes:\n  - id: check\n    script:\n      timeoutSec: 5\n      steps:\n        - id: unit\n          argv: [npm, run, test]\n");
+    }
+    const sync = { pull: "confirm", push: "manual" };
+    const config = { schemaVersion: "v1", sources: [
+      { id: "src-a", mode: "local", path: flowsA, sync, execution: { runtime: "claude" }, policy: { scripts: { path: ["/usr/bin"], allow: [["npm", "run", "test"]] } } },
+      { id: "src-b", mode: "local", path: flowsB, sync, execution: { runtime: "claude" }, policy: { scripts: { path: ["/usr/bin"], allow: [["git", "rev-parse"]] } } },
+      { id: "src-c", mode: "local", path: flowsC, sync, execution: { runtime: "claude" } }
+    ] };
+    const configPath = join(directory, "sources.json");
+    await writeFile(configPath, JSON.stringify(config));
+    const service = new FlowSourceService({ configPath });
+    await service.initialize();
+    const resolved = await service.resolve({ flowId: "scripted", profileId: "src-a", workspace: directory });
+    assert.deepEqual(resolved.scriptPolicy, config.sources[0].policy.scripts);
+    await assert.rejects(service.resolve({ flowId: "scripted", profileId: "src-b", workspace: directory }), { code: "SCRIPT_COMMAND_DENIED" });
+    await assert.rejects(service.resolve({ flowId: "scripted", profileId: "src-c", workspace: directory }), { code: "FLOW_SCRIPT_POLICY_REQUIRED" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

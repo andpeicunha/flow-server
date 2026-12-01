@@ -3,7 +3,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { FlowCatalog } from "../core/flow-catalog.js";
-import { validateFlowToolPolicy } from "../core/flow-tool-policy.js";
+import { validateFlowScriptPolicy, validateFlowToolPolicy } from "../core/flow-tool-policy.js";
 import { FlowError } from "../core/errors.js";
 import { loadFlowSourceConfig } from "../core/flow-source-config.js";
 import { defaultSkillRoots } from "../core/skill-resolver.js";
@@ -164,6 +164,7 @@ export class FlowSourceService {
     if (!executionProfile && runtime && execution?.runtime && runtime !== execution.runtime) throw new FlowError("RUNTIME_PROFILE_MISMATCH", "The requested runtime differs from this machine's configured runtime.");
     const selectedRuntime = executionProfile?.runtime ?? execution?.runtime ?? runtime;
     validateFlowToolPolicy(source, entry.flow, selectedRuntime);
+    validateFlowScriptPolicy(source, entry.flow);
     const flowDefinition = structuredClone(entry.flow);
     const fallbackExecutions = {};
     const mapper = executionProfile ?? execution;
@@ -209,6 +210,7 @@ export class FlowSourceService {
     if (source && gitIdentity) Object.assign(source, { gitCommit: gitIdentity.commit, currentBranch: gitIdentity.branch });
     return { flowId: entry.flow.id, profileId: selected.profileId, flowSourceId: entry.sourceId, flowContentHash: entry.contentHash,
       ...(selectedRuntime ? { runtime: selectedRuntime } : {}), flowDefinition,
+      ...(entry.flow.nodes.some((node) => node.script) ? { scriptPolicy: structuredClone(source.policy.scripts) } : {}),
       skillRoots: source?.skills?.roots ?? defaultSkillRoots(), skillRootsConfigured: Boolean(source?.skills?.roots),
       ...(executionProfile ? { executionProfileId: executionProfile.id, executionProfileSnapshot: structuredClone(executionProfile), availableExecutionProfiles: profiles.map(({ id, name, runtime }) => ({ id, name, runtime })) } : {}),
       ...(!executionProfile && execution?.fallback ? { fallbackExecutions } : {}), ...(gitIdentity?.commit ? { flowGitCommit: gitIdentity.commit } : {}) };
