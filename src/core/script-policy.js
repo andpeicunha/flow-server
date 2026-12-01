@@ -29,7 +29,7 @@ export function validScriptPolicy(policy) {
 
 // Fixed denylist: blocked even when the allowlist would match. Subcommands are matched in any position and case-insensitively,
 // so global options (docker -H h run, npm --prefix d exec) cannot hide them. A broad allow prefix such as ["git"] weakens this; prefer exact prefixes.
-const gitDeniedPrefixes = ["--config-env", "--output", "--upload-pack", "--receive-pack", "--exec", "--open-files-in-pager", "-o"];
+const gitDeniedPrefixes = ["--config-env", "--output", "--upload-pack", "--receive-pack", "--exec", "--open-files-in-pager", "-O"];
 function denied(argv) {
   const command = argv[0].toLowerCase();
   const rest = argv.slice(1).map((item) => item.toLowerCase());
@@ -40,7 +40,8 @@ function denied(argv) {
   }
   if (command === "docker") return rest.some((item) => ["run", "exec"].includes(item));
   if (command === "sysctl") return rest.some((item) => item === "-w" || item === "--write" || /^-[a-z]*w/.test(item) || item.includes("="));
-  if (command === "git") return rest.some((item) => item === "-c" || item === "--ext-diff" || gitDeniedPrefixes.some((prefix) => item.startsWith(prefix)));
+  // Only the executable name is case-insensitive (APFS); git flags are case-sensitive (-C and -c differ).
+  if (command === "git") return argv.slice(1).some((item) => item === "-c" || item === "--ext-diff" || gitDeniedPrefixes.some((prefix) => item.startsWith(prefix)));
   return false;
 }
 

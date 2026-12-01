@@ -517,7 +517,10 @@ export class RunService {
     const planned = planFlowNext(run.flowDefinition, run, receipts);
     if (planned.status === "blocked") throw new FlowError("BLOCK_NOT_RESOLVED", `The flow is still blocked: ${planned.reason}.`);
     if (planned.status === "stopped") throw new FlowError("RUN_STOP_RULE", "A stop rule applies. Inspect the run before continuing.");
-    if (run.block.nodeId && planned.status === "ready" && !planned.nodes.some((node) => node.id === run.block.nodeId)) {
+    // A script node that passed after flow_block already has its receipt: continuing only unblocks the run.
+    const blockedReceipt = receipts.find((item) => item.nodeId === run.block.nodeId);
+    const latePass = run.flowDefinition.nodes.find((item) => item.id === run.block.nodeId)?.script && blockedReceipt?.status === "completed" && blockedReceipt.output?.status === "pass";
+    if (run.block.nodeId && !latePass && planned.status === "ready" && !planned.nodes.some((node) => node.id === run.block.nodeId)) {
       throw new FlowError("BLOCK_NODE_NOT_READY", "The pending node is not ready. Inspect its dependencies before continuing.");
     }
     const blockedNodeId = run.block.nodeId;

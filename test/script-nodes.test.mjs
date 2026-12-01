@@ -499,7 +499,7 @@ test("denylist checks subcommands in any position, case-insensitively, for packa
     ["bunx", "x"], ["npx", "x"], ["Docker", "RUN", "x"],
     ["docker", "-H", "h", "run", "x"], ["docker", "container", "run", "x"], ["docker", "compose", "exec", "s", "id"], ["docker", "compose", "run", "s"],
     ["git", "diff", "--output=/tmp/x"], ["git", "fetch", "--upload-pack=sh"], ["git", "push", "--receive-pack=sh"], ["git", "--exec-path=/x", "status"],
-    ["git", "grep", "-O", "x"], ["git", "grep", "--open-files-in-pager=sh", "x"], ["git", "diff", "--ext-diff"], ["git", "-C", "x", "status"], ["GIT", "-c", "a=b", "status"]
+    ["git", "grep", "-O", "x"], ["git", "grep", "--open-files-in-pager=sh", "x"], ["git", "diff", "--ext-diff"], ["GIT", "-c", "a=b", "status"]
   ];
   for (const argv of denied) assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
   assertScriptArgv(["npm", "run", "test"], wide);
@@ -544,5 +544,33 @@ test("a result that arrives after the run left running is still recorded, withou
     assert.equal(ack2.runStatusChanged, true);
     assert.equal((await w.stateStore.readRun(second.id)).status, "stopped");
     assert.equal((await w.stateStore.listReceipts(second.id)).length, 1);
+  } finally { await w.cleanup(); }
+});
+
+test("git flags are case-sensitive: -C is allowed, -c and -O* are denied", () => {
+  const wide = { path: ["/usr/bin"], allow: [["git"]] };
+  assertScriptArgv(["git", "-C", "x", "status"], wide);
+  for (const argv of [["git", "-c", "a=b", "status"], ["git", "-Ofoo", "grep"], ["git", "grep", "-O"], ["git", "--exec-path=x", "status"]]) {
+    assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
+  }
+});
+
+test("flow_continue resumes a run blocked on a script node whose late result passed, without a new attempt", async () => {
+  const w = await world({ yaml: flowYaml("[slowone]"), allow: [["slowone"]] });
+  try {
+    await w.tool("slowone", "sleep 1");
+    const run = await w.start();
+    await w.runService.next(run.id);
+    const pending = w.runService.runScript(run.id, "check");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await w.runService.block(run.id, { nodeId: "check", reason: "operator paused it" });
+    await pending;
+    assert.equal((await w.stateStore.readRun(run.id)).status, "blocked");
+    const resumed = await w.runService.continueRun(run.id, { reason: "script already passed" });
+    assert.equal(resumed.status, "running");
+    assert.equal((await w.stateStore.readRun(run.id)).retry, undefined);
+    assert.equal((await w.stateStore.listReceipts(run.id)).length, 1);
+    const next = await w.runService.next(run.id);
+    assert.deepEqual(next.nodes.map((node) => node.id), ["report"]);
   } finally { await w.cleanup(); }
 });
