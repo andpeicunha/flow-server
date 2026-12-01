@@ -258,7 +258,8 @@ test("git captures ignore stderr: a git that warns on stderr still yields clean 
     git(box.workspace, "add", "a.txt");
     git(box.workspace, "commit", "-qm", "init");
     const head = git(box.workspace, "rev-parse", "HEAD").trim();
-    const result = await new ScriptRunner().run({ script: script([["ok"]], { capture: ["head", "diffHash", "untrackedHash"] }), workspace: box.workspace, policy: box.policy });
+    const policy = { ...box.policy, allow: [["ok"]] }; // git itself is used internally for captures and is not in the allowlist
+    const result = await new ScriptRunner().run({ script: script([["ok"]], { capture: ["head", "diffHash", "untrackedHash"] }), workspace: box.workspace, policy });
     assert.equal(result.output.captures.head, head);
     assert.match(result.output.captures.diffHash, /^[a-f0-9]{64}$/);
     assert.match(result.output.captures.untrackedHash, /^[a-f0-9]{64}$/);
