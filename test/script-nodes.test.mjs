@@ -574,3 +574,20 @@ test("flow_continue resumes a run blocked on a script node whose late result pas
     assert.deepEqual(next.nodes.map((node) => node.id), ["report"]);
   } finally { await w.cleanup(); }
 });
+
+test("npm family: a leading -- cannot hide the subcommand, and -- after a script runner still ends npm's own args", () => {
+  const wide = { path: ["/usr/bin"], allow: [["npm"], ["pnpm"], ["yarn"]] };
+  for (const argv of [["npm", "--", "exec", "evil"], ["pnpm", "--", "dlx", "x"], ["yarn", "--", "create", "x"], ["npm", "--prefix", "d", "--", "exec", "x"], ["npm", "-s", "--", "x", "y"]]) {
+    assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
+  }
+  assertScriptArgv(["npm", "run", "test", "--", "x", "create"], wide);
+  assertScriptArgv(["npm", "test", "--", "init"], wide);
+});
+
+test("git long options are denied even when abbreviated to a unique prefix of 3+ characters", () => {
+  const wide = { path: ["/usr/bin"], allow: [["git"]] };
+  for (const option of ["--upl=sh", "--upload=sh", "--rec=sh", "--receive=sh", "--ext", "--exe", "--exec-p=/x", "--open=sh", "--open-files=sh", "--out=/tmp/x", "--outp", "--config=x=y", "--config-e=x=y", "--ext-d"]) {
+    assert.throws(() => assertScriptArgv(["git", "status", option], wide), { code: "SCRIPT_COMMAND_DENIED" }, option);
+  }
+  assertScriptArgv(["git", "status", "--short", "--branch", "--no-ext-diff"], wide);
+});

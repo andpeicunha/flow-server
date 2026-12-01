@@ -24,6 +24,7 @@ async function sandbox(scripts = {}) {
 const script = (steps, extra = {}) => ({ timeoutSec: 20, steps: steps.map((argv, index) => ({ id: `s${index + 1}`, argv })), ...extra });
 const exists = (path) => access(path).then(() => true, () => false);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; } };
+const waitFor = async (path) => { for (let i = 0; i < 100; i += 1) { if (await exists(path)) return; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(`${path} never appeared`); };
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8" });
 
 test("exit 0 passes and exit 3 fails with its exit code and failing step", async () => {
@@ -281,7 +282,7 @@ test("killActiveScriptGroups (daemon shutdown) terminates running scripts and th
   const box = await sandbox({ longrun: `sleep 30 &\necho $! > "${"$"}PWD/long.pid"\nwait` });
   try {
     const running = new ScriptRunner({ killGraceMs: 200 }).run({ script: script([["longrun"]], { timeoutSec: 60 }), workspace: box.workspace, policy: box.policy });
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await waitFor(join(box.workspace, "long.pid"));
     assert.equal(killActiveScriptGroups({ graceMs: 200 }), 1);
     const result = await running;
     assert.deepEqual([result.outcome, result.code], ["failed", "SCRIPT_KILLED"]);
@@ -306,7 +307,7 @@ test("redaction covers auth tokens in key/value pairs and PEM bodies whose BEGIN
 
 test("ServiceHost.stop terminates running scripts before waiting for the HTTP server", async () => {
   const { ServiceHost } = await import("../src/service/service-host.js");
-  const box = await sandbox({ longrun: "sleep 30" });
+  const box = await sandbox({ longrun: `echo up > "${"$"}PWD/up"\nsleep 30` });
   const files = { readFile: async () => { const error = new Error("none"); error.code = "ENOENT"; throw error; }, rename: async () => {}, rm: async () => {}, writeFile: async () => {} };
   const fakeServer = { once() {}, off() {}, listen(_port, _host, done) { done(); }, close(done) { setTimeout(done, 20); } };
   const host = new ServiceHost({ stateDir: box.root, port: 4999, fs: files,
@@ -316,9 +317,27 @@ test("ServiceHost.stop terminates running scripts before waiting for the HTTP se
   try {
     await host.start();
     const running = new ScriptRunner({ killGraceMs: 200 }).run({ script: script([["longrun"]], { timeoutSec: 60 }), workspace: box.workspace, policy: box.policy });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await waitFor(join(box.workspace, "up"));
     await host.stop();
     const result = await running;
     assert.equal(result.code, "SCRIPT_KILLED");
   } finally { await box.cleanup(); }
+});
+
+test("redactText stays linear on adversarial input (no ReDoS)", () => {
+  const MB = 1024 * 1024;
+  const inputs = {
+    "1 MB of A on one line": "A".repeat(MB),
+    "1 MB of a with no breaks": "a".repeat(MB),
+    "1 MB in 76-char base64 lines": `${"A".repeat(76)}\n`.repeat(Math.floor(MB / 77)),
+    "1 MB in 77-char lines": `${"A".repeat(77)}\n`.repeat(Math.floor(MB / 78)),
+    "1 MB of token-like words": "token_".repeat(Math.floor(MB / 6)),
+    "1 MB of BEGIN markers without END": `-----BEGIN ${"PRIVATE"} KEY-----`.repeat(Math.floor(MB / 27)),
+    "1 MB of spaces after a key": `password${" ".repeat(MB)}`
+  };
+  for (const [name, text] of Object.entries(inputs)) {
+    const started = Date.now();
+    redactText(text);
+    assert.ok(Date.now() - started < 500, `${name} took ${Date.now() - started} ms`);
+  }
 });

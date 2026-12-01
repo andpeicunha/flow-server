@@ -29,19 +29,29 @@ export function validScriptPolicy(policy) {
 
 // Fixed denylist: blocked even when the allowlist would match. Subcommands are matched in any position and case-insensitively,
 // so global options (docker -H h run, npm --prefix d exec) cannot hide them. A broad allow prefix such as ["git"] weakens this; prefer exact prefixes.
-const gitDeniedPrefixes = ["--config-env", "--output", "--upload-pack", "--receive-pack", "--exec", "--open-files-in-pager", "-O"];
+const gitDeniedLong = ["config-env", "output", "upload-pack", "receive-pack", "exec", "exec-path", "open-files-in-pager", "ext-diff"];
+const npmScriptRunners = ["run", "run-script", "test", "t", "tst", "start", "stop", "restart"];
+function gitOptionDenied(item) {
+  if (item === "-c" || item.startsWith("-O")) return true;
+  if (!item.startsWith("--")) return false;
+  const name = item.slice(2).split("=")[0];
+  // git accepts any unique prefix of a long option, so --upl=sh is --upload-pack=sh.
+  return gitDeniedLong.some((long) => (name.length >= 3 && long.startsWith(name)) || name.startsWith(long));
+}
 function denied(argv) {
   const command = argv[0].toLowerCase();
   const rest = argv.slice(1).map((item) => item.toLowerCase());
   if (["npx", "bunx"].includes(command)) return true;
   if (["npm", "pnpm", "yarn"].includes(command)) {
-    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest; // after "--" the arguments belong to the script, not to the package manager
+    // "--" ends the package manager's own arguments only once a script-running subcommand precedes it; a leading "--" hides nothing.
+    const separator = rest.indexOf("--");
+    const own = separator !== -1 && rest.slice(0, separator).some((item) => npmScriptRunners.includes(item)) ? rest.slice(0, separator) : rest;
     return own.some((item) => ["exec", "x", "init", "create", "dlx"].includes(item));
   }
   if (command === "docker") return rest.some((item) => ["run", "exec"].includes(item));
   if (command === "sysctl") return rest.some((item) => item === "-w" || item === "--write" || /^-[a-z]*w/.test(item) || item.includes("="));
   // Only the executable name is case-insensitive (APFS); git flags are case-sensitive (-C and -c differ).
-  if (command === "git") return argv.slice(1).some((item) => item === "-c" || item === "--ext-diff" || gitDeniedPrefixes.some((prefix) => item.startsWith(prefix)));
+  if (command === "git") return argv.slice(1).some(gitOptionDenied);
   return false;
 }
 
