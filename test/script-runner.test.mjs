@@ -150,9 +150,9 @@ test("commands outside the allowlist, with a path, or on the denylist are reject
     }
     await assert.rejects(runner.run({ script: script([["sh", "-c", "true"]]), workspace: box.workspace, policy: box.policy }), { code: "SCRIPT_COMMAND_DENIED", message: /not allowed by policy\.scripts\.allow/ });
     assert.equal(await exists(marker), false);
-    const denyPolicy = { ...box.policy, allow: [["git"], ["docker"], ["npm"], ["npx"], ["sysctl"]] };
-    for (const argv of [["git", "-c", "core.x=1", "status"], ["docker", "run", "x"], ["npm", "exec", "x"], ["npx", "x"], ["sysctl", "-w", "a=1"]]) {
-      await assert.rejects(runner.run({ script: script([argv]), workspace: box.workspace, policy: denyPolicy }), { code: "SCRIPT_COMMAND_DENIED" });
+    const denyPolicy = { ...box.policy, allow: [["git", "status"], ["docker", "ps"], ["npm", "run"], ["npx"], ["sysctl"]] };
+    for (const argv of [["git", "status", "-c", "core.x=1"], ["docker", "ps", "run"], ["npm", "run", "exec"], ["npx", "x"], ["sysctl", "-w", "a=1"]]) {
+      await assert.rejects(runner.run({ script: script([argv]), workspace: box.workspace, policy: denyPolicy }), { code: "SCRIPT_COMMAND_DENIED", message: /denylist/ }, JSON.stringify(argv));
     }
     await assert.rejects(runner.run({ script: script([["ok"], ["sh", "-c", "true"]]), workspace: box.workspace, policy: box.policy }), { code: "SCRIPT_COMMAND_DENIED" });
     assert.equal(await exists(join(box.workspace, "ok-ran")), false, "step 1 must not run when step 2 is denied");

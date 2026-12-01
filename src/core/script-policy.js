@@ -12,6 +12,8 @@ function validAbsoluteDir(path) {
     && !path.split("/").some((part) => part === ".." || part === ".") && normalize(path) === (path.length > 1 ? path.replace(/\/+$/, "") : path);
 }
 
+const subcommandTools = new Set(["npm", "pnpm", "yarn", "git", "docker"]);
+
 export function validScriptPolicy(policy) {
   if (!object(policy) || !Object.keys(policy).every((key) => ["path", "allow"].includes(key))) return false;
   const { path, allow } = policy;
@@ -20,6 +22,8 @@ export function validScriptPolicy(policy) {
   const seen = new Set();
   for (const prefix of allow) {
     if (!Array.isArray(prefix) || prefix.length < 1 || prefix.length > 16 || !validArgv0(prefix[0]) || !prefix.slice(1).every((item) => validArg(item, 256))) return false;
+    // Package managers, git and docker need an explicit subcommand: a bare ["git"] would allow every subcommand and option.
+    if (subcommandTools.has(prefix[0].toLowerCase()) && (prefix.length < 2 || prefix[1].startsWith("-"))) return false;
     const key = JSON.stringify(prefix);
     if (seen.has(key)) return false;
     seen.add(key);
@@ -38,14 +42,15 @@ function gitOptionDenied(item) {
   // git accepts any unique prefix of a long option, so --upl=sh is --upload-pack=sh.
   return gitDeniedLong.some((long) => (name.length >= 3 && long.startsWith(name)) || name.startsWith(long));
 }
-function denied(argv) {
+export function isScriptArgvDenied(argv) {
   const command = argv[0].toLowerCase();
   const rest = argv.slice(1).map((item) => item.toLowerCase());
   if (["npx", "bunx"].includes(command)) return true;
   if (["npm", "pnpm", "yarn"].includes(command)) {
     // "--" ends the package manager's own arguments only once a script-running subcommand precedes it; a leading "--" hides nothing.
+    // The runner must be the first argument (the subcommand itself); an option value such as `--prefix test` cannot fake it.
     const separator = rest.indexOf("--");
-    const own = separator !== -1 && rest.slice(0, separator).some((item) => npmScriptRunners.includes(item)) ? rest.slice(0, separator) : rest;
+    const own = separator !== -1 && npmScriptRunners.includes(rest[0]) ? rest.slice(0, separator) : rest;
     return own.some((item) => ["exec", "x", "init", "create", "dlx"].includes(item));
   }
   if (command === "docker") return rest.some((item) => ["run", "exec"].includes(item));
@@ -59,7 +64,7 @@ export function assertScriptArgv(argv, policy) {
   const fail = (message) => { throw new FlowError("SCRIPT_COMMAND_DENIED", message); };
   if (!Array.isArray(argv) || argv.length < 1 || !argv.every((item) => validArg(item)) || !validArgv0(argv[0])) fail("Script argv must be a non-empty string array whose executable is a bare name.");
   if (!policy || !validScriptPolicy(policy)) fail("The source has no valid policy.scripts.");
-  if (denied(argv)) fail(`Script command ${argv[0]} is blocked by the fixed denylist.`);
+  if (isScriptArgvDenied(argv)) fail(`Script command ${argv[0]} is blocked by the fixed denylist.`);
   const allowed = policy.allow.some((prefix) => prefix.length <= argv.length && prefix.every((item, index) => item === argv[index]));
   if (!allowed) fail(`Script command ${argv[0]} is not allowed by policy.scripts.allow.`);
 }

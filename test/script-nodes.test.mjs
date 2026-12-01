@@ -3,11 +3,11 @@ import test from "node:test";
 import { parseFlowDocument, validateFlowDocument } from "../src/core/flow-document.js";
 import { validateFlowSourceConfig } from "../src/core/flow-source-config.js";
 import { validToolPolicy, validateFlowScriptPolicy } from "../src/core/flow-tool-policy.js";
-import { assertScriptArgv, validScriptPolicy } from "../src/core/script-policy.js";
+import { assertScriptArgv, isScriptArgvDenied, validScriptPolicy } from "../src/core/script-policy.js";
 
 const script = { timeoutSec: 30, steps: [{ id: "unit", argv: ["npm", "run", "test"] }], capture: ["head"] };
 const flowWith = (node, schemaVersion = "v2") => ({ schemaVersion, id: "script-flow", nodes: [{ id: "check", ...node }] });
-const policy = { path: ["/usr/bin", "/bin"], allow: [["npm", "run", "test"], ["git", "rev-parse"], ["git"], ["npm"], ["docker"], ["sysctl"]] };
+const policy = { path: ["/usr/bin", "/bin"], allow: [["npm", "run", "test"], ["git", "rev-parse"], ["sysctl", "-n"]] };
 
 test("script nodes are v2-only and accept the documented shape", () => {
   const parsed = validateFlowDocument(flowWith({ script }));
@@ -57,7 +57,7 @@ test("argv allowlist matches exact prefixes and keeps a fixed denylist", () => {
   }
   for (const argv of [["git", "-c", "core.pager=x", "rev-parse"], ["git", "--config-env=a=B", "rev-parse"], ["docker", "run", "x"], ["docker", "exec", "c", "id"],
     ["sysctl", "-w", "a=1"], ["npm", "exec", "x"], ["npm", "x", "y"], ["npx", "x"]]) {
-    assert.throws(() => assertScriptArgv(argv, policy), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
+    assert.equal(isScriptArgvDenied(argv), true, JSON.stringify(argv));
   }
 });
 
@@ -493,7 +493,6 @@ test("the OpenAPI contract documents the script route with token, idempotency ke
 });
 
 test("denylist checks subcommands in any position, case-insensitively, for package managers, docker and git", () => {
-  const wide = { path: ["/usr/bin"], allow: [["git"], ["docker"], ["npm"], ["pnpm"], ["yarn"], ["npx"], ["bunx"], ["Docker"], ["NPM"]] };
   const denied = [
     ["pnpm", "exec", "x"], ["pnpm", "dlx", "x"], ["yarn", "dlx", "x"], ["npm", "init", "x"], ["npm", "create", "x"], ["npm", "--prefix", "d", "exec", "x"], ["NPM", "EXEC", "x"],
     ["bunx", "x"], ["npx", "x"], ["Docker", "RUN", "x"],
@@ -501,13 +500,13 @@ test("denylist checks subcommands in any position, case-insensitively, for packa
     ["git", "diff", "--output=/tmp/x"], ["git", "fetch", "--upload-pack=sh"], ["git", "push", "--receive-pack=sh"], ["git", "--exec-path=/x", "status"],
     ["git", "grep", "-O", "x"], ["git", "grep", "--open-files-in-pager=sh", "x"], ["git", "diff", "--ext-diff"], ["GIT", "-c", "a=b", "status"]
   ];
-  for (const argv of denied) assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
-  assertScriptArgv(["npm", "run", "test"], wide);
-  assertScriptArgv(["git", "status", "--short"], wide);
+  for (const argv of denied) assert.equal(isScriptArgvDenied(argv), true, JSON.stringify(argv));
+  assert.equal(isScriptArgvDenied(["npm", "run", "test"]), false);
+  assert.equal(isScriptArgvDenied(["git", "status", "--short"]), false);
 });
 
 test("validScriptPolicy rejects every malformed shape and accepts the minimal one", () => {
-  const ok = { path: ["/usr/bin"], allow: [["git"]] };
+  const ok = { path: ["/usr/bin"], allow: [["git", "status"]] };
   assert.equal(validScriptPolicy(ok), true);
   for (const bad of [null, [], "x", { ...ok, extra: 1 }, { path: "/bin", allow: ok.allow }, { path: ["/bin/"], allow: ok.allow }, { path: ["/a", "/a"], allow: ok.allow }, { path: ["/a/./b"], allow: ok.allow },
     { path: Array.from({ length: 17 }, (_v, i) => `/d${i}`), allow: ok.allow }, { path: ["/bin"], allow: Array.from({ length: 129 }, (_v, i) => [`c${i}`]) },
@@ -548,10 +547,9 @@ test("a result that arrives after the run left running is still recorded, withou
 });
 
 test("git flags are case-sensitive: -C is allowed, -c and -O* are denied", () => {
-  const wide = { path: ["/usr/bin"], allow: [["git"]] };
-  assertScriptArgv(["git", "-C", "x", "status"], wide);
+  assert.equal(isScriptArgvDenied(["git", "-C", "x", "status"]), false);
   for (const argv of [["git", "-c", "a=b", "status"], ["git", "-Ofoo", "grep"], ["git", "grep", "-O"], ["git", "--exec-path=x", "status"]]) {
-    assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
+    assert.equal(isScriptArgvDenied(argv), true, JSON.stringify(argv));
   }
 });
 
@@ -576,18 +574,35 @@ test("flow_continue resumes a run blocked on a script node whose late result pas
 });
 
 test("npm family: a leading -- cannot hide the subcommand, and -- after a script runner still ends npm's own args", () => {
-  const wide = { path: ["/usr/bin"], allow: [["npm"], ["pnpm"], ["yarn"]] };
   for (const argv of [["npm", "--", "exec", "evil"], ["pnpm", "--", "dlx", "x"], ["yarn", "--", "create", "x"], ["npm", "--prefix", "d", "--", "exec", "x"], ["npm", "-s", "--", "x", "y"]]) {
-    assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
+    assert.equal(isScriptArgvDenied(argv), true, JSON.stringify(argv));
   }
-  assertScriptArgv(["npm", "run", "test", "--", "x", "create"], wide);
-  assertScriptArgv(["npm", "test", "--", "init"], wide);
+  assert.equal(isScriptArgvDenied(["npm", "run", "test", "--", "x", "create"]), false);
+  assert.equal(isScriptArgvDenied(["npm", "test", "--", "init"]), false);
 });
 
 test("git long options are denied even when abbreviated to a unique prefix of 3+ characters", () => {
-  const wide = { path: ["/usr/bin"], allow: [["git"]] };
   for (const option of ["--upl=sh", "--upload=sh", "--rec=sh", "--receive=sh", "--ext", "--exe", "--exec-p=/x", "--open=sh", "--open-files=sh", "--out=/tmp/x", "--outp", "--config=x=y", "--config-e=x=y", "--ext-d"]) {
-    assert.throws(() => assertScriptArgv(["git", "status", option], wide), { code: "SCRIPT_COMMAND_DENIED" }, option);
+    assert.equal(isScriptArgvDenied(["git", "status", option]), true, option);
   }
-  assertScriptArgv(["git", "status", "--short", "--branch", "--no-ext-diff"], wide);
+  assert.equal(isScriptArgvDenied(["git", "status", "--short", "--branch", "--no-ext-diff"]), false);
+});
+
+test("broad allow entries are invalid for npm, pnpm, yarn, git and docker: a subcommand is required", () => {
+  const withAllow = (...allow) => ({ path: ["/usr/bin"], allow });
+  for (const bad of [["npm"], ["git"], ["docker"], ["pnpm"], ["yarn"], ["npm", "--prefix"], ["git", "-C"], ["NPM"], ["Git", "-c"]]) {
+    assert.equal(validScriptPolicy(withAllow(bad)), false, JSON.stringify(bad));
+    assert.equal(validToolPolicy({ scripts: withAllow(bad) }), false, JSON.stringify(bad));
+  }
+  for (const good of [["npm", "run", "test"], ["git", "rev-parse"], ["openspec", "validate"], ["docker", "ps"], ["sysctl"], ["make"]]) {
+    assert.equal(validScriptPolicy(withAllow(good)), true, JSON.stringify(good));
+  }
+  assert.throws(() => assertScriptArgv(["git", "status"], withAllow(["git"])), { code: "SCRIPT_COMMAND_DENIED" });
+});
+
+test("npm family: a script runner only counts as the first argument, so an option value cannot fake it", () => {
+  for (const argv of [["npm", "--prefix", "test", "--", "exec", "evil"], ["npm", "-C", "run", "--", "exec", "x"], ["pnpm", "--dir", "start", "--", "dlx", "x"]]) {
+    assert.equal(isScriptArgvDenied(argv), true, JSON.stringify(argv));
+  }
+  assert.equal(isScriptArgvDenied(["npm", "run", "test", "--", "exec"]), false);
 });
