@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
 import { FlowError } from "./errors.js";
 
@@ -27,17 +27,20 @@ export function validScriptPolicy(policy) {
   return true;
 }
 
-const firstOperand = (argv) => argv.slice(1).find((item) => !item.startsWith("-"));
-
-// Fixed denylist: blocked even when the allowlist would match.
+// Fixed denylist: blocked even when the allowlist would match. Subcommands are matched in any position and case-insensitively,
+// so global options (docker -H h run, npm --prefix d exec) cannot hide them. A broad allow prefix such as ["git"] weakens this; prefer exact prefixes.
+const gitDeniedPrefixes = ["--config-env", "--output", "--upload-pack", "--receive-pack", "--exec", "--open-files-in-pager", "-o"];
 function denied(argv) {
-  const [command] = argv;
-  const rest = argv.slice(1);
-  if (command === "git") return rest.some((item) => item === "-c" || item.startsWith("--config-env"));
-  if (command === "docker") return ["run", "exec"].includes(firstOperand(argv));
-  if (command === "sysctl") return rest.some((item) => item === "-w" || item === "--write" || /^-[a-zA-Z]*w/.test(item) || item.includes("="));
-  if (command === "npm") return ["exec", "x"].includes(firstOperand(argv));
-  if (command === "npx") return true;
+  const command = argv[0].toLowerCase();
+  const rest = argv.slice(1).map((item) => item.toLowerCase());
+  if (["npx", "bunx"].includes(command)) return true;
+  if (["npm", "pnpm", "yarn"].includes(command)) {
+    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest; // after "--" the arguments belong to the script, not to the package manager
+    return own.some((item) => ["exec", "x", "init", "create", "dlx"].includes(item));
+  }
+  if (command === "docker") return rest.some((item) => ["run", "exec"].includes(item));
+  if (command === "sysctl") return rest.some((item) => item === "-w" || item === "--write" || /^-[a-z]*w/.test(item) || item.includes("="));
+  if (command === "git") return rest.some((item) => item === "-c" || item === "--ext-diff" || gitDeniedPrefixes.some((prefix) => item.startsWith(prefix)));
   return false;
 }
 
@@ -59,7 +62,7 @@ export async function resolveScriptExecutable(name, policy) {
       const info = await stat(candidate);
       if (!info.isFile()) continue;
       await access(candidate, constants.X_OK);
-      return await realpath(candidate).then(() => candidate);
+      return candidate;
     } catch { /* try the next policy.path entry */ }
   }
   throw new FlowError("SCRIPT_SPAWN_FAILED", `Executable ${name} was not found in policy.scripts.path.`);

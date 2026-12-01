@@ -6,7 +6,9 @@ const sensitivePatterns = [
   /\bBearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi,
   /\bnpm_[A-Za-z0-9]{20,}\b/g,
   /\bglpat-[A-Za-z0-9_-]{16,}/g,
-  /\b(?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+/gi
+  /(?:[A-Za-z0-9+\/]{60,}={0,2}[ \t]*\n)+-----END [A-Z ]*PRIVATE KEY-----/g, // PEM whose BEGIN line was cut off
+  /(?:^|\n)(?:[A-Za-z0-9+\/]{64,76}={0,2}[ \t]*(?:\n|$)){3,}/g, // long base64 block (PEM body without markers)
+  /[A-Za-z0-9_-]*(?:api[_-]?key|(?:access|auth|refresh)?[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+/gi
 ];
 
 export function redactText(value) {

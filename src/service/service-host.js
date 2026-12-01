@@ -7,6 +7,7 @@ import { createHttpServer } from "./http-server.js";
 import { RunService } from "./run-service.js";
 import { FlowSourceService } from "./flow-source-service.js";
 import { RunReviewService } from "./run-review-service.js";
+import { killActiveScriptGroups } from "./script-runner.js";
 
 function validPort(port) {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -78,6 +79,7 @@ export class ServiceHost {
     this.status = "stopping";
     const server = this.server;
     this.server = undefined;
+    killActiveScriptGroups(); // running script nodes must not outlive the daemon (and would block server.close)
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     await this.removeMetadata();
     await this.lock.release();

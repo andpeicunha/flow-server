@@ -479,15 +479,15 @@ required for local sources.
 A v2 node can declare `script:` instead of agent fields: `{ timeoutSec, steps: [{ id, argv: [...] }], capture?: [head|diffHash|untrackedHash] }`. It cannot be combined with `agent`, `prompt`, `model` or `timeout`.
 
 - `flow_next` lists it with `kind: "script"` (no argv). Run it with `flow run-script <run> <node>` or the `flow_run_script` MCP tool. Commands come from the flow pinned at run start, never from the request. Agents cannot checkpoint script nodes.
-- The source must allow it: `policy.scripts` in `sources.json` is `{ "path": ["/abs/dir", ...], "allow": [["npm","run","test"], ...] }`. Commands run with no shell, `argv[0]` must be a bare name found in `path`, and must match an allowed argv prefix. `git -c`, `git --config-env`, `docker run|exec`, `sysctl -w`, `npm exec` and `npx` are always denied. A flow with script nodes and no `policy.scripts` fails at start (`FLOW_SCRIPT_POLICY_REQUIRED`).
+- The source must allow it: `policy.scripts` in `sources.json` is `{ "path": ["/abs/dir", ...], "allow": [["npm","run","test"], ...] }`. Commands run with no shell, `argv[0]` must be a bare name found in `path`, and must match an allowed argv prefix. A fixed denylist always applies, matching subcommands in any position and case-insensitively: `git` with `-c`/`-C`/`--config-env`/`--output*`/`--upload-pack*`/`--receive-pack*`/`--exec*`/`--open-files-in-pager*`/`-O*`/`--ext-diff`, `docker run|exec` (also `docker -H h run`, `docker compose run|exec`), `sysctl -w`, `npm|pnpm|yarn exec|x|init|create|dlx` (before `--`), `npx` and `bunx`. A broad allow prefix such as `["git"]` weakens that protection; prefer exact prefixes like `["git","rev-parse"]`. A flow with script nodes and no `policy.scripts` fails at start (`FLOW_SCRIPT_POLICY_REQUIRED`).
 - The child gets a minimal environment (`PATH` from the policy, `HOME`, `LANG`, `CI=1`, `GIT_TERMINAL_PROMPT=0`), runs in the run workspace, one script at a time (`SCRIPT_BUSY` otherwise). Exit code != 0 completes the receipt with `output.status: "fail"` and blocks the run (resume with `flow_continue`). Timeouts and spawn problems produce a `failed` receipt (`SCRIPT_TIMEOUT`, `SCRIPT_SPAWN_FAILED`, `SCRIPT_KILLED`). `failureTail` stays in the receipt and is never injected into agent prompts.
-- Limits: delivery is at-least-once (a service crash during a script can re-run it after a retry), and children that call `setsid` escape the process-group kill. Remote catalogs reject script nodes (`REMOTE_SCRIPT_NODE_UNSUPPORTED`).
+- Limits: delivery is at-least-once (a service crash during a script can re-run it after a retry), and children that call `setsid` escape the process-group kill. Stopping the daemon (SIGTERM) terminates running script process groups. Remote catalogs reject script nodes (`REMOTE_SCRIPT_NODE_UNSUPPORTED`).
 
 ## Low-cost run evidence and flow review
 
 Node receipts may record bounded duration, attempt, declared agent/model,
 effort, optional runtime token counts (`tokenUsage.inputTokens` and
-`tokenUsage.outputTokens`), Skills, deterministic validation, and passive review signals. Missing token counts are unknown; the service cannot verify the runtime source. Signals
+`tokenUsage.outputTokens`), Skills, and passive review signals. Deterministic `validation` is written only by the server for script nodes; agents cannot send it in `flow_checkpoint`. Missing token counts are unknown; the service cannot verify the runtime source. Signals
 are advisory and must set `affectsRun: false`; they never change an active run.
 `serverTiming` is written only by the server at checkpoint; `contracts/v1/receipt.schema.json` describes only the checkpoint input.
 

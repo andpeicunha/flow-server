@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { redactText } from "../src/core/redaction.js";
-import { ScriptRunner } from "../src/service/script-runner.js";
+import { ScriptRunner, killActiveScriptGroups } from "../src/service/script-runner.js";
 
 async function sandbox(scripts = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "script-runner-")));
@@ -69,7 +70,7 @@ test("missing executable and missing workspace are infrastructure failures", asy
 });
 
 test("timeout kills the parent and its grandchild and reports SCRIPT_TIMEOUT", async () => {
-  const box = await sandbox({ slow: `sleep 60 &\necho $! > "${"$"}PWD/grandchild.pid"\nwait` });
+  const box = await sandbox({ slow: `sleep 8 &\necho $! > "${"$"}PWD/grandchild.pid"\nwait` });
   try {
     const started = Date.now();
     const result = await new ScriptRunner({ killGraceMs: 200 }).run({ script: script([["slow"]], { timeoutSec: 1 }), workspace: box.workspace, policy: box.policy });
@@ -143,6 +144,10 @@ test("commands outside the allowlist, with a path, or on the denylist are reject
     for (const argv of [["sh", "-c", `touch ${marker}`], ["node", "-e", `require('fs').writeFileSync('${marker}','')`], ["/bin/rm", "-rf", marker], [join(box.bin, "ok")], ["./ok"], ["../bin/ok"]]) {
       await assert.rejects(runner.run({ script: script([argv]), workspace: box.workspace, policy: box.policy }), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
     }
+    for (const argv of [["/bin/rm", "-rf", marker], [join(box.bin, "ok")], ["./ok"], ["../bin/ok"]]) {
+      await assert.rejects(runner.run({ script: script([argv]), workspace: box.workspace, policy: box.policy }), { code: "SCRIPT_COMMAND_DENIED", message: /bare name/ }, JSON.stringify(argv));
+    }
+    await assert.rejects(runner.run({ script: script([["sh", "-c", "true"]]), workspace: box.workspace, policy: box.policy }), { code: "SCRIPT_COMMAND_DENIED", message: /not allowed by policy\.scripts\.allow/ });
     assert.equal(await exists(marker), false);
     const denyPolicy = { ...box.policy, allow: [["git"], ["docker"], ["npm"], ["npx"], ["sysctl"]] };
     for (const argv of [["git", "-c", "core.x=1", "status"], ["docker", "run", "x"], ["npm", "exec", "x"], ["npx", "x"], ["sysctl", "-w", "a=1"]]) {
@@ -240,5 +245,80 @@ test("only one script runs at a time: a concurrent call gets SCRIPT_BUSY immedia
     assert.ok(Date.now() - started < 500);
     assert.equal((await first).output.status, "pass");
     assert.equal((await new ScriptRunner().run({ script: script([["quick"]]), workspace: box.workspace, policy: box.policy })).output.status, "pass");
+  } finally { await box.cleanup(); }
+});
+
+test("git captures ignore stderr: a git that warns on stderr still yields clean head and hashes", async () => {
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const box = await sandbox({ git: `echo "warning: noisy stderr" >&2\nexec ${realGit} "$@"`, ok: "true" });
+  try {
+    git(box.workspace, "init", "-q");
+    await writeFile(join(box.workspace, "a.txt"), "one\n");
+    git(box.workspace, "add", "a.txt");
+    git(box.workspace, "commit", "-qm", "init");
+    const head = git(box.workspace, "rev-parse", "HEAD").trim();
+    const result = await new ScriptRunner().run({ script: script([["ok"]], { capture: ["head", "diffHash", "untrackedHash"] }), workspace: box.workspace, policy: box.policy });
+    assert.equal(result.output.captures.head, head);
+    assert.match(result.output.captures.diffHash, /^[a-f0-9]{64}$/);
+    assert.match(result.output.captures.untrackedHash, /^[a-f0-9]{64}$/);
+    const empty = createHash("sha256").digest("hex");
+    assert.equal(result.output.captures.diffHash, empty, "stderr noise must not enter the diff hash");
+  } finally { await box.cleanup(); }
+});
+
+test("a grandchild left behind by a script that exits normally is killed with its process group", async () => {
+  const box = await sandbox({ leaver: `sleep 30 &\necho $! > "${"$"}PWD/left.pid"\nexit 0` });
+  try {
+    const result = await new ScriptRunner().run({ script: script([["leaver"]]), workspace: box.workspace, policy: box.policy });
+    assert.equal(result.output.status, "pass");
+    const pid = Number((await readFile(join(box.workspace, "left.pid"), "utf8")).trim());
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(alive(pid), false);
+  } finally { await box.cleanup(); }
+});
+
+test("killActiveScriptGroups (daemon shutdown) terminates running scripts and their children", async () => {
+  const box = await sandbox({ longrun: `sleep 30 &\necho $! > "${"$"}PWD/long.pid"\nwait` });
+  try {
+    const running = new ScriptRunner({ killGraceMs: 200 }).run({ script: script([["longrun"]], { timeoutSec: 60 }), workspace: box.workspace, policy: box.policy });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(killActiveScriptGroups({ graceMs: 200 }), 1);
+    const result = await running;
+    assert.deepEqual([result.outcome, result.code], ["failed", "SCRIPT_KILLED"]);
+    const pid = Number((await readFile(join(box.workspace, "long.pid"), "utf8")).trim());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(alive(pid), false);
+    assert.equal(killActiveScriptGroups(), 0);
+  } finally { await box.cleanup(); }
+});
+
+test("redaction covers auth tokens in key/value pairs and PEM bodies whose BEGIN line was cut", () => {
+  const line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKjAbCdEfGh";
+  const cases = ["//registry.npmjs.org/:_authToken=abcdef123456", "authToken=abc123def", "token: abc123def456", "TOKEN=abc123def456", "refresh_token=abc123def456"];
+  for (const text of cases) assert.equal(/abc123|abcdef123456/.test(redactText(`pre ${text} post`)), false, text);
+  const cut = `${line}\n${line}\n${line}\n-----END PRIVATE KEY-----`;
+  assert.equal(redactText(`log\n${cut}\nafter`).includes(line.slice(0, 40)), false);
+  assert.equal(redactText(`log\n${line}\n${line}\n${line}\nafter`).includes(line.slice(0, 40)), false);
+  const hashes = Array.from({ length: 4 }, () => "a".repeat(40)).join("\n");
+  assert.equal(redactText(hashes), hashes);
+  assert.equal(redactText("plain build output: 12 passed"), "plain build output: 12 passed");
+});
+
+test("ServiceHost.stop terminates running scripts before waiting for the HTTP server", async () => {
+  const { ServiceHost } = await import("../src/service/service-host.js");
+  const box = await sandbox({ longrun: "sleep 30" });
+  const files = { readFile: async () => { const error = new Error("none"); error.code = "ENOENT"; throw error; }, rename: async () => {}, rm: async () => {}, writeFile: async () => {} };
+  const fakeServer = { once() {}, off() {}, listen(_port, _host, done) { done(); }, close(done) { setTimeout(done, 20); } };
+  const host = new ServiceHost({ stateDir: box.root, port: 4999, fs: files,
+    createLock: () => ({ acquire: async () => ({ instanceId: "i" }), release: async () => {}, owner: { instanceId: "i" } }),
+    createToken: () => ({ loadOrCreate: async () => "t" }), createFlowSourceService: () => ({ initialize: async () => {}, resolve: async () => ({}) }),
+    createServer: () => fakeServer });
+  try {
+    await host.start();
+    const running = new ScriptRunner({ killGraceMs: 200 }).run({ script: script([["longrun"]], { timeoutSec: 60 }), workspace: box.workspace, policy: box.policy });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await host.stop();
+    const result = await running;
+    assert.equal(result.code, "SCRIPT_KILLED");
   } finally { await box.cleanup(); }
 });

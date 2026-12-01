@@ -689,7 +689,7 @@ export class RunService {
 
   async recordScriptResult(id, nodeId, { attempt, runtime }, result) {
     const run = await this.stateStore.readRun(id);
-    if (run.status !== "running") throw new FlowError("RUN_NOT_ACTIVE", "The run changed while the script was running; its result was not recorded.");
+    const runMoved = run.status !== "running"; // e.g. flow_block, pause or stop arrived while the script ran
     if ((await this.stateStore.listReceipts(id)).some((item) => item.nodeId === nodeId && (item.attempt ?? 1) === attempt)) throw new FlowError("NODE_NOT_READY", "The node already has a receipt for this attempt.");
     const completed = result.outcome === "completed";
     const passed = completed && result.output.status === "pass";
@@ -704,6 +704,16 @@ export class RunService {
     this.validateReceiptEvidence(receipt);
     const serverTiming = await this.serverTimingFor(id, nodeId, attempt);
     await this.stateStore.writeReceipt({ ...receipt, serverTiming });
+    if (runMoved) {
+      // Keep the evidence but do not reopen or advance the run; a blocked run on this node takes the script outcome as its block reason.
+      if (run.status === "blocked" && run.block?.nodeId === nodeId && !passed) {
+        run.block = completed ? { reason: "STOP_RULE", nodeId, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node.", recordedAt: this.now() }
+          : { reason: "NODE_FAILED", nodeId, recordedAt: this.now(), details: receipt.summary.slice(0, 2000) };
+        await this.stateStore.writeRun(run);
+      }
+      const moved = completed ? { status: result.output.status, exitCode: result.output.exitCode } : { code: result.code };
+      return { ...ackRun(run, { nodeId, attempt }), script: moved, recorded: true, runStatusChanged: true };
+    }
     delete run.retry;
     if (!completed) {
       run.status = transitionRun(run.status, "block");

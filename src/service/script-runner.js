@@ -11,9 +11,20 @@ import { assertScriptArgv, resolveScriptExecutable } from "../core/script-policy
 const WINDOW_BYTES = 16 * 1024;
 const TAIL_LINES = 40;
 const TAIL_BYTES = 4096;
+const MAX_GIT_STDOUT = 16 * 1024 * 1024;
 
 // One script at a time for the whole process; a second concurrent call is refused immediately (no queue).
 let busy = false;
+
+// Process groups of the scripts that are running now, so a daemon shutdown can take them down with it.
+const activeGroups = new Set();
+
+export function killActiveScriptGroups({ graceMs = 5000 } = {}) {
+  const groups = [...activeGroups];
+  for (const pid of groups) killGroup(pid, "SIGTERM");
+  if (groups.length) setTimeout(() => { for (const pid of groups) if (activeGroups.has(pid)) killGroup(pid, "SIGKILL"); }, graceMs).unref();
+  return groups.length;
+}
 
 const continuation = (byte) => (byte & 0xc0) === 0x80;
 
@@ -45,7 +56,7 @@ function killGroup(pid, signal) {
 }
 
 // Runs one process (no shell) in its own process group. Output is streamed into a bounded window, never accumulated.
-function runProcess({ executable, args, cwd, env, timeoutMs, killGraceMs, onData, stdout }) {
+function runProcess({ executable, args, cwd, env, timeoutMs, killGraceMs, onData, onStdout, onStderr, stdout }) {
   return new Promise((resolve) => {
     let child;
     let timedOut = false;
@@ -55,6 +66,7 @@ function runProcess({ executable, args, cwd, env, timeoutMs, killGraceMs, onData
       if (settled) return;
       settled = true;
       timers.forEach(clearTimeout);
+      if (child?.pid) activeGroups.delete(child.pid);
       resolve(result);
     };
     try {
@@ -62,10 +74,10 @@ function runProcess({ executable, args, cwd, env, timeoutMs, killGraceMs, onData
     } catch (error) {
       return finish({ spawnError: error });
     }
+    if (child.pid) activeGroups.add(child.pid);
     child.on("error", (error) => finish({ spawnError: error }));
-    if (stdout) child.stdout.on("data", (chunk) => stdout.write(chunk));
-    else child.stdout.on("data", onData);
-    child.stderr.on("data", onData ?? (() => {}));
+    child.stdout.on("data", stdout ? (chunk) => stdout.write(chunk) : onStdout ?? onData ?? (() => {}));
+    child.stderr.on("data", onStderr ?? onData ?? (() => {}));
     if (timeoutMs) {
       timers.push(setTimeout(() => {
         timedOut = true;
@@ -86,14 +98,18 @@ function runProcess({ executable, args, cwd, env, timeoutMs, killGraceMs, onData
 async function git(context, args, extra = {}) {
   const executable = await resolveScriptExecutable("git", context.policy);
   const chunks = [];
+  let size = 0;
+  let overflow = false;
   const hash = extra.hash ? createHash("sha256") : undefined;
   const result = await runProcess({
     executable, args: ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], cwd: context.cwd, env: childEnvironment(context.policy),
     timeoutMs: 60_000, killGraceMs: context.killGraceMs,
-    onData: (chunk) => { if (!hash) chunks.push(chunk); },
+    // Only stdout is captured (stderr is discarded so warnings cannot contaminate hashes or parsed output), bounded by MAX_GIT_STDOUT.
+    onStdout: (chunk) => { size += chunk.length; if (size > MAX_GIT_STDOUT) overflow = true; else chunks.push(chunk); },
+    onStderr: () => {},
     stdout: hash ? { write: (chunk) => hash.update(chunk) } : undefined
   });
-  if (result.spawnError || result.code !== 0) return { ok: false };
+  if (result.spawnError || result.code !== 0 || overflow) return { ok: false };
   return { ok: true, hash: hash?.digest("hex"), stdout: Buffer.concat(chunks) };
 }
 

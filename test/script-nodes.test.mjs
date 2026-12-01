@@ -491,3 +491,58 @@ test("the OpenAPI contract documents the script route with token, idempotency ke
   assert.ok(operation.responses["409"] && operation.responses["401"]);
   assert.equal(api.paths["/v1/runs/{id}/nodes/{nodeId}/script"].get, undefined);
 });
+
+test("denylist checks subcommands in any position, case-insensitively, for package managers, docker and git", () => {
+  const wide = { path: ["/usr/bin"], allow: [["git"], ["docker"], ["npm"], ["pnpm"], ["yarn"], ["npx"], ["bunx"], ["Docker"], ["NPM"]] };
+  const denied = [
+    ["pnpm", "exec", "x"], ["pnpm", "dlx", "x"], ["yarn", "dlx", "x"], ["npm", "init", "x"], ["npm", "create", "x"], ["npm", "--prefix", "d", "exec", "x"], ["NPM", "EXEC", "x"],
+    ["bunx", "x"], ["npx", "x"], ["Docker", "RUN", "x"],
+    ["docker", "-H", "h", "run", "x"], ["docker", "container", "run", "x"], ["docker", "compose", "exec", "s", "id"], ["docker", "compose", "run", "s"],
+    ["git", "diff", "--output=/tmp/x"], ["git", "fetch", "--upload-pack=sh"], ["git", "push", "--receive-pack=sh"], ["git", "--exec-path=/x", "status"],
+    ["git", "grep", "-O", "x"], ["git", "grep", "--open-files-in-pager=sh", "x"], ["git", "diff", "--ext-diff"], ["git", "-C", "x", "status"], ["GIT", "-c", "a=b", "status"]
+  ];
+  for (const argv of denied) assert.throws(() => assertScriptArgv(argv, wide), { code: "SCRIPT_COMMAND_DENIED" }, JSON.stringify(argv));
+  assertScriptArgv(["npm", "run", "test"], wide);
+  assertScriptArgv(["git", "status", "--short"], wide);
+});
+
+test("validScriptPolicy rejects every malformed shape and accepts the minimal one", () => {
+  const ok = { path: ["/usr/bin"], allow: [["git"]] };
+  assert.equal(validScriptPolicy(ok), true);
+  for (const bad of [null, [], "x", { ...ok, extra: 1 }, { path: "/bin", allow: ok.allow }, { path: ["/bin/"], allow: ok.allow }, { path: ["/a", "/a"], allow: ok.allow }, { path: ["/a/./b"], allow: ok.allow },
+    { path: Array.from({ length: 17 }, (_v, i) => `/d${i}`), allow: ok.allow }, { path: ["/bin"], allow: Array.from({ length: 129 }, (_v, i) => [`c${i}`]) },
+    { path: ["/bin"], allow: [["git", 1]] }, { path: ["/bin"], allow: [["git", ""]] }, { path: ["/bin"], allow: [["a\\b"]] }, { path: ["/bin"], allow: [["git\0"]] }, { path: ["/bin"], allow: [Array.from({ length: 17 }, () => "a")] }]) {
+    assert.equal(validScriptPolicy(bad), false, JSON.stringify(bad));
+  }
+});
+
+test("a result that arrives after the run left running is still recorded, without reopening or advancing the run", async () => {
+  const w = await world({ yaml: flowYaml("[slowone]"), allow: [["slowone"]] });
+  try {
+    await w.tool("slowone", "sleep 1");
+    const run = await w.start();
+    await w.runService.next(run.id);
+    const pending = w.runService.runScript(run.id, "check");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await w.runService.block(run.id, { nodeId: "check", reason: "operator paused it" });
+    const ack = await pending;
+    assert.equal(ack.recorded, true);
+    assert.equal(ack.runStatusChanged, true);
+    assert.equal(ack.status, "blocked");
+    assert.equal(ack.script.status, "pass");
+    const receipts = await w.stateStore.listReceipts(run.id);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].output.status, "pass");
+    assert.equal((await w.stateStore.readRun(run.id)).status, "blocked");
+    // a stop during the script is also recorded and keeps the run terminal
+    const second = await w.start();
+    await w.runService.next(second.id);
+    const pending2 = w.runService.runScript(second.id, "check");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await w.runService.transition(second.id, "stop");
+    const ack2 = await pending2;
+    assert.equal(ack2.runStatusChanged, true);
+    assert.equal((await w.stateStore.readRun(second.id)).status, "stopped");
+    assert.equal((await w.stateStore.listReceipts(second.id)).length, 1);
+  } finally { await w.cleanup(); }
+});
