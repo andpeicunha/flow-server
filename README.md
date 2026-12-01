@@ -474,6 +474,15 @@ and rollback behavior. Pull always requires confirmation. The optional remote
 catalog, VPS, Caddy, Cloudflare, and WorkOS deployment are paused and are not
 required for local sources.
 
+### Script nodes (deterministic steps)
+
+A v2 node can declare `script:` instead of agent fields: `{ timeoutSec, steps: [{ id, argv: [...] }], capture?: [head|diffHash|untrackedHash] }`. It cannot be combined with `agent`, `prompt`, `model` or `timeout`.
+
+- `flow_next` lists it with `kind: "script"` (no argv). Run it with `flow run-script <run> <node>` or the `flow_run_script` MCP tool. Commands come from the flow pinned at run start, never from the request. Agents cannot checkpoint script nodes.
+- The source must allow it: `policy.scripts` in `sources.json` is `{ "path": ["/abs/dir", ...], "allow": [["npm","run","test"], ...] }`. Commands run with no shell, `argv[0]` must be a bare name found in `path`, and must match an allowed argv prefix. `git -c`, `git --config-env`, `docker run|exec`, `sysctl -w`, `npm exec` and `npx` are always denied. A flow with script nodes and no `policy.scripts` fails at start (`FLOW_SCRIPT_POLICY_REQUIRED`).
+- The child gets a minimal environment (`PATH` from the policy, `HOME`, `LANG`, `CI=1`, `GIT_TERMINAL_PROMPT=0`), runs in the run workspace, one script at a time (`SCRIPT_BUSY` otherwise). Exit code != 0 completes the receipt with `output.status: "fail"` and blocks the run (resume with `flow_continue`). Timeouts and spawn problems produce a `failed` receipt (`SCRIPT_TIMEOUT`, `SCRIPT_SPAWN_FAILED`, `SCRIPT_KILLED`). `failureTail` stays in the receipt and is never injected into agent prompts.
+- Limits: delivery is at-least-once (a service crash during a script can re-run it after a retry), and children that call `setsid` escape the process-group kill. Remote catalogs reject script nodes (`REMOTE_SCRIPT_NODE_UNSUPPORTED`).
+
 ## Low-cost run evidence and flow review
 
 Node receipts may record bounded duration, attempt, declared agent/model,
