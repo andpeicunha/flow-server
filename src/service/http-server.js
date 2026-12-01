@@ -122,7 +122,9 @@ export function createHttpServer({ runService, runReviewService, flowSourceServi
 
       const runMatch = url.pathname.match(/^\/v1\/runs\/(run_[a-z0-9-]{1,63})(?:\/(checkpoint|lifecycle|audit|next|retry|block|continue|switch-runtime))?$/);
       const reportMatch = url.pathname.match(/^\/v1\/runs\/(run_[a-z0-9-]{1,63})\/reports\/([a-z][a-z0-9_-]{0,62})$/);
-      if (request.method === "GET" && runMatch?.[2] === undefined) return send(response, 200, await runService.get(runMatch[1]));
+      const scriptMatch = url.pathname.match(/^\/v1\/runs\/(run_[a-z0-9-]{1,63})\/nodes\/([a-z][a-z0-9_-]{0,62})\/script$/);
+      if (scriptMatch && request.method !== "POST") return send(response, 404, error(404, "NOT_FOUND", "Route not found.").body);
+      if (request.method === "GET" && runMatch && runMatch[2] === undefined) return send(response, 200, await runService.get(runMatch[1]));
       if (request.method === "GET" && runMatch?.[2] === "audit") return send(response, 200, await runService.audit(runMatch[1]));
       if (request.method === "GET" && reportMatch) {
         if (!(await token.matches(request.headers["x-flow-local-token"]))) throw new FlowError("UNAUTHORIZED", "A valid local service token is required.");
@@ -134,6 +136,13 @@ export function createHttpServer({ runService, runReviewService, flowSourceServi
       }
 
       const body = request.method === "POST" ? await readJson(request, reportMatch ? 1024 * 1024 + 16 * 1024 : maxBodyBytes) : undefined;
+      if (request.method === "POST" && scriptMatch) {
+        const result = await mutation(request, body, async () => {
+          if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) throw new FlowError("INVALID_SCRIPT_REQUEST", "Script commands come from the pinned flow; the request body must be empty.");
+          return { status: 200, body: await runService.runScript(scriptMatch[1], scriptMatch[2]) };
+        });
+        return send(response, result.status, result.body);
+      }
       if (request.method === "POST" && url.pathname === "/v1/runs") {
         const result = await mutation(request, body, async () => {
           validateCreate(body);
@@ -205,7 +214,7 @@ export function createHttpServer({ runService, runReviewService, flowSourceServi
       return send(response, 404, error(404, "NOT_FOUND", "Route not found.").body);
     } catch (caught) {
       const known = caught instanceof FlowError;
-      const status = caught.code === "UNAUTHORIZED" ? 401 : ["RUN_NOT_FOUND", "FLOW_NOT_FOUND"].includes(caught.code) ? 404 : caught.code === "IDEMPOTENCY_CONFLICT" ? 409 : known ? 400 : 500;
+      const status = caught.code === "UNAUTHORIZED" ? 401 : ["RUN_NOT_FOUND", "FLOW_NOT_FOUND"].includes(caught.code) ? 404 : ["IDEMPOTENCY_CONFLICT", "SCRIPT_BUSY"].includes(caught.code) ? 409 : known ? 400 : 500;
       return send(response, status, { error: { code: known ? caught.code : "INTERNAL_ERROR", message: known ? caught.message : "Internal service error." } });
     }
   });
