@@ -156,17 +156,17 @@ test("commands outside the allowlist, with a path, or on the denylist are reject
 
 test("the child gets a minimal environment: no inherited secrets, CI=1 and GIT_TERMINAL_PROMPT=0", async () => {
   const box = await sandbox({ dumpenv: `env > "${"$"}PWD/env.txt"` });
-  process.env.FLOW_TEST_SECRET = "super-secret-value";
+  process.env.FLOW_TEST_LEAK = "leak-me-value";
   try {
     await new ScriptRunner().run({ script: script([["dumpenv"]]), workspace: box.workspace, policy: box.policy });
     const lines = (await readFile(join(box.workspace, "env.txt"), "utf8")).split("\n");
-    assert.ok(!lines.some((line) => line.includes("super-secret-value")));
+    assert.ok(!lines.some((line) => line.includes("leak-me-value")));
     assert.ok(lines.includes("CI=1"));
     assert.ok(lines.includes("GIT_TERMINAL_PROMPT=0"));
     assert.ok(lines.includes(`PATH=${box.policy.path.join(":")}`));
     assert.ok(lines.some((line) => line.startsWith("HOME=")));
     assert.ok(lines.some((line) => line.startsWith("LANG=")));
-  } finally { delete process.env.FLOW_TEST_SECRET; await box.cleanup(); }
+  } finally { delete process.env.FLOW_TEST_LEAK; await box.cleanup(); }
 });
 
 test("PATH comes from the policy: a shadowing binary in the workspace never runs", async () => {
