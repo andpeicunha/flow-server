@@ -1,6 +1,6 @@
 import { FlowError } from "../core/errors.js";
 import { isRfc3339DateTime, rfc3339TimeValue } from "../core/date-time.js";
-import { evaluateCondition } from "./flow-scheduler.js";
+import { evaluateCondition, fixNodeIds } from "./flow-scheduler.js";
 
 const flowIdPattern = /^[a-z][a-z0-9-]{0,62}$/;
 const profileIdPattern = /^[a-z][a-z0-9-]{0,62}$/;
@@ -97,7 +97,8 @@ export class RunReviewService {
       const expected = Array.isArray(run.flowDefinition?.nodes) ? new Set(run.flowDefinition.nodes.map((node) => node.id)) : undefined;
       if (expected?.size > maxReviewNodes) throw new FlowError("FLOW_REVIEW_EVIDENCE_LIMIT", `Flow review supports at most ${maxReviewNodes} expected nodes.`);
       const actual = new Set(receipts.map((receipt) => receipt.nodeId));
-      const missingNodeIds = expected ? [...expected].filter((nodeId) => !actual.has(nodeId)).sort() : [];
+      const fixIds = Array.isArray(run.flowDefinition?.nodes) ? fixNodeIds(run.flowDefinition) : new Set();
+      const missingNodeIds = expected ? [...expected].filter((nodeId) => !actual.has(nodeId) && !fixIds.has(nodeId)).sort() : [];
       const unexpectedNodeIds = expected ? [...actual].filter((nodeId) => !expected.has(nodeId)).sort() : [];
       const markedHistory = history.map((receipt) => ({ ...receipt, stopRuleBlocked: receipt.status === "completed" && (run.flowDefinition?.stopWhen ?? []).some((rule) =>
         rule.mode === "block" && rule.step === receipt.nodeId && evaluateCondition(rule, new Map([[receipt.nodeId, receipt]])).matches === true) }));
