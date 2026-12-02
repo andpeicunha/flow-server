@@ -211,3 +211,59 @@ test("a completed script receipt with output.status fail blocks implicitly; pass
   const agentFail = { ...base, nodes: [{ id: "check" }, { id: "next", after: ["check"] }] };
   assert.equal(planFlowNext(agentFail, {}, [completed("check", { status: "fail" })]).status, "ready");
 });
+
+const fixFlow = {
+  schemaVersion: "v2", id: "fix-plan",
+  stopWhen: [{ step: "independent_verify", jsonPath: "status", notEquals: "pass", status: "needs_fix", next: "fix it", mode: "block" }],
+  nodes: [
+    { id: "build" },
+    { id: "independent_verify", after: ["build"], fixNode: "fix_findings", model: "m/strong", retryModel: "m/cheap" },
+    { id: "fix_findings", after: ["independent_verify"], model: "m/cheap", prompt: "Fix: {{step.independent_verify}}" },
+    { id: "closeout", after: ["independent_verify"] }
+  ]
+};
+const rcp = (nodeId, output, attempt = 1) => ({ ...completed(nodeId, output), attempt });
+const cycle = { verifyNodeId: "independent_verify", fixNodeId: "fix_findings", verifyAttempt: 1, fixAttempt: 1 };
+
+test("fix node is never ready in the static plan and done closes without its receipt", () => {
+  const first = planFlowNext(fixFlow, {}, [rcp("build", {})]);
+  assert.deepEqual(first.nodes.map((node) => node.id), ["independent_verify"]);
+  const passed = planFlowNext(fixFlow, {}, [rcp("build", {}), rcp("independent_verify", { status: "pass" })]);
+  assert.deepEqual(passed.nodes.map((node) => node.id), ["closeout"]);
+  const done = planFlowNext(fixFlow, {}, [rcp("build", {}), rcp("independent_verify", { status: "pass" }), rcp("closeout", {})]);
+  assert.equal(done.status, "done");
+});
+
+test("flows without fixNode keep the same done and blocked behavior", () => {
+  const plain = { id: "plain", nodes: [{ id: "a" }, { id: "b", after: ["a"] }] };
+  assert.equal(planFlowNext(plain, {}, [rcp("a", {})]).nodes[0].id, "b");
+  assert.equal(planFlowNext(plain, {}, [rcp("a", {}), rcp("b", {})]).status, "done");
+});
+
+test("a pending fix cycle offers only the fix node, ignores the verify stop rule and never reports done", () => {
+  const receipts = [rcp("build", {}), rcp("independent_verify", { status: "fail" })];
+  assert.equal(planFlowNext(fixFlow, {}, receipts).reason, "STOP_RULE");
+  const pending = planFlowNext(fixFlow, { fixCycle: cycle }, receipts);
+  assert.equal(pending.status, "ready");
+  assert.deepEqual(pending.nodes.map((node) => node.id), ["fix_findings"]);
+  assert.match(pending.nodes[0].prompt, /"?status"?: "fail"/);
+  assert.equal(pending.nodes[0].model, "m/cheap");
+  const noFixReceiptButAllElseDone = planFlowNext(fixFlow, { fixCycle: cycle }, [...receipts, rcp("closeout", {})]);
+  assert.notEqual(noFixReceiptButAllElseDone.status, "done");
+});
+
+test("a pending cycle with a recorded fix receipt does not close the run", () => {
+  const result = planFlowNext(fixFlow, { fixCycle: cycle }, [rcp("build", {}), rcp("independent_verify", { status: "pass" }), rcp("fix_findings", { status: "fixed" }), rcp("closeout", {})]);
+  assert.notEqual(result.status, "done");
+  assert.notEqual(result.status, "ready");
+});
+
+test("audit of a passing run that never opened the fix node has no NODE_EVIDENCE_MISSING", async () => {
+  const run = { id: "run_fix", status: "completed", flowDefinition: fixFlow };
+  const receipts = ["build", "independent_verify", "closeout"].map((nodeId) => rcp(nodeId, { status: "pass" }));
+  const service = new RunService({ stateStore: { readRun: async () => run, listReceipts: async () => receipts } });
+  service.get = async () => run;
+  const audit = await service.audit("run_fix");
+  assert.equal(audit.result, "passed");
+  assert.deepEqual(audit.findings, []);
+});

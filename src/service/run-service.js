@@ -5,7 +5,7 @@ import { isRfc3339DateTime } from "../core/date-time.js";
 import { fingerprintWorkspace } from "../core/workspace-context.js";
 import { validateOutput } from "../core/output-schema.js";
 import { hashSkillFile, locateSkill, resolveFlowSkills, skillMissingError } from "../core/skill-resolver.js";
-import { evaluateCondition, planFlowNext } from "./flow-scheduler.js";
+import { evaluateCondition, fixNodeIds, planFlowNext } from "./flow-scheduler.js";
 import { ScriptRunner } from "./script-runner.js";
 
 // Compact acknowledgement for flow_checkpoint and flow_continue (flow_switch_runtime keeps its full response). Full state stays in flow_inspect/flow_audit.
@@ -938,8 +938,9 @@ export class RunService {
     if (!run.flowDefinition?.nodes) findings.push({ code: "FLOW_DEFINITION_MISSING" });
     else {
       const recorded = new Set(receipts.map((receipt) => receipt.nodeId));
+      const fixIds = fixNodeIds(run.flowDefinition);
       for (const node of run.flowDefinition.nodes) {
-        if (!recorded.has(node.id)) findings.push({ code: "NODE_EVIDENCE_MISSING", nodeId: node.id });
+        if (!recorded.has(node.id) && !fixIds.has(node.id)) findings.push({ code: "NODE_EVIDENCE_MISSING", nodeId: node.id });
       }
     }
     if (run.status === "failed") findings.push({ code: "RUN_FAILED" });
