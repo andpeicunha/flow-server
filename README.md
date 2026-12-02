@@ -483,6 +483,17 @@ A v2 node can declare `script:` instead of agent fields: `{ timeoutSec, steps: [
 - The child gets a minimal environment (`PATH` from the policy, `HOME`, `LANG`, `CI=1`, `GIT_TERMINAL_PROMPT=0`), runs in the run workspace, one script at a time (`SCRIPT_BUSY` otherwise). Exit code != 0 completes the receipt with `output.status: "fail"` and blocks the run (resume with `flow_continue`). Timeouts and spawn problems produce a `failed` receipt (`SCRIPT_TIMEOUT`, `SCRIPT_SPAWN_FAILED`, `SCRIPT_KILLED`). `failureTail` stays in the receipt and is never injected into agent prompts.
 - Limits: delivery is at-least-once (a service crash during a script can re-run it after a retry), and children that call `setsid` escape the process-group kill. Stopping the daemon (SIGTERM) terminates running script process groups. Remote catalogs reject script nodes (`REMOTE_SCRIPT_NODE_UNSUPPORTED`).
 
+## Fix node (fixNode)
+
+A verify node can name a fix node (v2 only): `fixNode: fix_findings`. The fix is an ordinary agent node (own `model`, `outputSchema`, `retry`), so repairs get their own receipt, cheap model and separate cost in `flow_review`.
+
+- Cycle: the verify ends with `output.status: "fail"` and `stopWhen` (mode `block`) blocks the run. `flow_continue` (same review fields and `userApproval` rules as today) then opens the fix instead of the verify. The FAIL receipt stays live so `{{step.independent_verify}}` renders in the fix prompt. When the fix checkpoints with `output.status: "fixed"`, the server archives the FAIL receipt (and any earlier fix) and opens the next verify attempt (`retryModel`, delta mode) in one write. The gate stays human: each cycle needs `flow_continue`.
+- Trigger: only `output.status` `fail` (case-insensitive). `blocked` and `blocked_env` keep the current path (the verify itself is retried). There is no extra trigger field.
+- Counting: the fix does not use the verify retry budget; every new verify attempt does (`retry: 2` allows attempts 1-3, the 3rd failure needs `userApproval`). Fix attempts are numbered per run (monotonic) and count against the fix node's own `retry` only when a failed fix is retried.
+- Fix status other than `fixed` (`partial`, `blocked`, missing) is recorded as `failed` (`NODE_FAILED`), the verify is not reopened, and retrying the fix still leads to the verify afterwards.
+- Rules: the fix node cannot be a script node, be the verify itself, declare `fixNode` or `when`, be shared by two verify nodes, or appear in `after`/`dependsOn`/`when` of any node. The static plan ignores it (never ready alone, not required for `done` or the audit). Agents cannot send `validation` for it, and it can only be checkpointed inside an open cycle.
+- Limit: the fixer can "fix" the test instead of the code. The defense is the next verify attempt, which re-judges the result; keep `fixNode` flows behind a verify that checks test changes.
+
 ## Low-cost run evidence and flow review
 
 Node receipts may record bounded duration, attempt, declared agent/model,
