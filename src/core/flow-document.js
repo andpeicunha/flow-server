@@ -8,7 +8,7 @@ const identifier = /^[a-z][a-z0-9-]{0,62}$/;
 const nodeIdentifier = /^[a-z][a-z0-9_-]{0,62}$/;
 const safeText = (value, max = 64 * 1024) => typeof value === "string" && value.length <= max;
 const rootKeys = new Set(["schemaVersion", "id", "name", "title", "description", "keepAwake", "route", "routing", "stopWhen", "nodes", "taskContext"]);
-const nodeKeys = new Set(["id", "title", "after", "dependsOn", "agent", "role", "model", "retryModel", "effort", "variant", "executor", "skills", "mcps", "constraints", "prompt", "input", "output", "outputSchema", "when", "evidencePolicy", "timeout", "retry", "parallelSafe", "reusable", "skillToolSupport", "script"]);
+const nodeKeys = new Set(["id", "title", "after", "dependsOn", "agent", "role", "model", "retryModel", "effort", "variant", "executor", "skills", "mcps", "constraints", "prompt", "input", "output", "outputSchema", "when", "evidencePolicy", "timeout", "retry", "parallelSafe", "reusable", "skillToolSupport", "script", "fixNode"]);
 const stopKeys = new Set(["step", "jsonPath", "equals", "notEquals", "in", "notIn", "status", "next", "mode"]);
 const whenKeys = new Set(["step", "jsonPath", "equals", "notEquals", "in", "notIn"]);
 const scriptNodeKeys = new Set(["id", "title", "after", "dependsOn", "when", "retry", "parallelSafe", "output", "evidencePolicy", "script"]);
@@ -84,6 +84,26 @@ function normalizeLegacy(value) {
   if (normalized.stopWhen && !Array.isArray(normalized.stopWhen)) normalized.stopWhen = [normalized.stopWhen];
   delete normalized.route;
   return normalized;
+}
+
+// fixNode links a verify node to its fix node (v2 only). The fix node is opened by the server, never by the static plan.
+function validateFixNodes(value, version, nodesById, ancestors) {
+  const claimed = new Set();
+  for (const node of value.nodes) {
+    if (node.fixNode === undefined) continue;
+    const target = nodesById.get(node.fixNode);
+    if (version !== "v2" || typeof node.fixNode !== "string" || !target || target === node || target.script || target.fixNode !== undefined || target.when !== undefined || claimed.has(node.fixNode)) {
+      fail(`Flow node ${node.id} has an invalid fixNode: v2 only, one existing non-script fix node, not itself, without fixNode or when, and not shared.`);
+    }
+    claimed.add(node.fixNode);
+    const verifyAncestors = ancestors(node.id);
+    if (verifyAncestors.has(target.id)) fail(`Flow node ${node.id} fixNode creates a dependency cycle: the verify depends on its fix node.`);
+    if ([...ancestors(target.id)].some((id) => id !== node.id && !verifyAncestors.has(id))) fail(`Flow node ${node.id} fixNode ${target.id} may only depend on the verify node or on ancestors of the verify node (a downstream or unrelated dependency would keep the fix from ever being ready).`);
+  }
+  for (const node of value.nodes) {
+    const dependencies = node.after ?? node.dependsOn ?? [];
+    if (dependencies.some((id) => claimed.has(id)) || (node.when && claimed.has(node.when.step))) fail("A fix node cannot be a dependency or condition source of another node.");
+  }
 }
 
 export function validateFlowDocument(input) {
@@ -175,6 +195,7 @@ export function validateFlowDocument(input) {
     visited.add(id);
   }
   for (const id of nodeIds) visitNode(id);
+  validateFixNodes(value, version, nodesById, ancestors);
   validateLimits(value);
   return structuredClone(value);
 }

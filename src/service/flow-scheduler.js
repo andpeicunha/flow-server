@@ -117,10 +117,51 @@ function skillWarningsFor(node, run) {
   }];
 }
 
+export function fixNodeIds(flow) {
+  return new Set((flow.nodes ?? []).flatMap((node) => typeof node.fixNode === "string" ? [node.fixNode] : []));
+}
+
 export function planFlowNext(flow, run, receiptList) {
+  const fixIds = fixNodeIds(flow);
+  const describeNode = (node) => node.script ? {
+    id: node.id,
+    title: node.title ?? node.id,
+    kind: "script",
+    dependsOn: dependenciesOf(node),
+    ...(node.output ? { output: node.output } : {})
+  } : ({
+    ...(skillWarningsFor(node, run) ? { skillWarnings: skillWarningsFor(node, run) } : {}),
+    id: node.id,
+    title: node.title ?? node.id,
+    agent: node.agent,
+    role: node.role,
+    model: node.model,
+    ...(node.retryModel ? { retryModel: node.retryModel } : {}),
+    effort: node.effort,
+    variant: node.variant,
+    executor: node.executor,
+    skills: node.skills ?? [],
+    ...(skillPathsFor(node, run) ? { skillPaths: skillPathsFor(node, run) } : {}),
+    ...(node.reusable === true ? { reusable: true } : {}),
+    mcps: node.mcps ?? [],
+    toolGuidance: skillPathsFor(node, run) ? SKILL_PATH_GUIDANCE : BASE_TOOL_GUIDANCE,
+    constraints: node.constraints ?? [],
+    prompt: renderPrompt(node.prompt ?? node.input ?? node.output, run, receipts, flow),
+    output: node.output,
+    dependsOn: dependenciesOf(node),
+    ...(node.evidencePolicy ? { evidencePolicy: node.evidencePolicy } : {})
+  });
   const receipts = new Map(receiptList.map((receipt) => [receipt.nodeId, receipt]));
   const failed = receiptList.find((receipt) => receipt.status === "failed");
   if (failed) return { status: "blocked", reason: "DEPENDENCY_FAILED", nodeId: failed.nodeId };
+  // A pending fix cycle (opened by flow_continue) offers only the fix node; the verify stop rule stays satisfied by the open cycle.
+  const cycle = run?.fixCycle;
+  const cycleFix = cycle && fixIds.has(cycle.fixNodeId) ? flow.nodes.find((node) => node.id === cycle.fixNodeId) : undefined;
+  if (cycleFix) {
+    if (receipts.has(cycleFix.id)) return { status: "blocked", reason: "FIX_CYCLE_PENDING", nodeId: cycleFix.id, nodes: [], skipped: [] };
+    if (!readyNode(cycleFix, receipts).ready) return { status: "blocked", reason: "DEPENDENCIES_UNRESOLVED", nodeId: cycleFix.id, nodes: [], skipped: [] };
+    return { status: "ready", nodes: [describeNode(cycleFix)], skipped: [] };
+  }
   for (const rule of flow.stopWhen ?? []) {
     if (!receipts.has(rule.step)) continue;
     if (receipts.get(rule.step).status === "skipped") continue;
@@ -148,7 +189,7 @@ export function planFlowNext(flow, run, receiptList) {
   while (madeProgress) {
     madeProgress = false;
     for (const node of flow.nodes) {
-      if (receipts.has(node.id)) continue;
+      if (receipts.has(node.id) || fixIds.has(node.id)) continue;
       const readiness = readyNode(node, receipts);
       if (readiness.failedDependency) return { status: "blocked", reason: "DEPENDENCY_FAILED", nodeId: node.id, skipped };
       if (!readiness.ready) continue;
@@ -167,39 +208,12 @@ export function planFlowNext(flow, run, receiptList) {
   }
 
   const ready = flow.nodes.filter((node) => {
-    if (receipts.has(node.id)) return false;
+    if (receipts.has(node.id) || fixIds.has(node.id)) return false;
     if (!readyNode(node, receipts).ready) return false;
     if (!node.when) return true;
     return evaluateCondition(node.when, receipts).matches;
-  }).map((node) => node.script ? {
-    id: node.id,
-    title: node.title ?? node.id,
-    kind: "script",
-    dependsOn: dependenciesOf(node),
-    ...(node.output ? { output: node.output } : {})
-  } : ({
-    ...(skillWarningsFor(node, run) ? { skillWarnings: skillWarningsFor(node, run) } : {}),
-    id: node.id,
-    title: node.title ?? node.id,
-    agent: node.agent,
-    role: node.role,
-    model: node.model,
-    ...(node.retryModel ? { retryModel: node.retryModel } : {}),
-    effort: node.effort,
-    variant: node.variant,
-    executor: node.executor,
-    skills: node.skills ?? [],
-    ...(skillPathsFor(node, run) ? { skillPaths: skillPathsFor(node, run) } : {}),
-    ...(node.reusable === true ? { reusable: true } : {}),
-    mcps: node.mcps ?? [],
-    toolGuidance: skillPathsFor(node, run) ? SKILL_PATH_GUIDANCE : BASE_TOOL_GUIDANCE,
-    constraints: node.constraints ?? [],
-    prompt: renderPrompt(node.prompt ?? node.input ?? node.output, run, receipts, flow),
-    output: node.output,
-    dependsOn: dependenciesOf(node),
-    ...(node.evidencePolicy ? { evidencePolicy: node.evidencePolicy } : {})
-  }));
-  const result = { status: ready.length ? "ready" : receipts.size === flow.nodes.length ? "done" : "blocked", nodes: ready, skipped: skipped.map(({ _node, ...receipt }) => receipt) };
+  }).map(describeNode);
+  const result = { status: ready.length ? "ready" : receipts.size - [...receipts.keys()].filter((id) => fixIds.has(id)).length === flow.nodes.length - fixIds.size ? "done" : "blocked", nodes: ready, skipped: skipped.map(({ _node, ...receipt }) => receipt) };
   if (result.status === "blocked") result.reason = "DEPENDENCIES_UNRESOLVED";
   return result;
 }
