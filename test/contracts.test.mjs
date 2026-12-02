@@ -75,3 +75,22 @@ test("source and flow schemas accept policy and node MCPs and reject malformed r
     assert.equal(validate(flow), false);
   }
 });
+
+test("the v2 contract accepts script nodes and rejects agent-field mixing and malformed scripts", async () => {
+  const validate = new Ajv2020({ strict: true }).compile(await json("../contracts/v2/flow-document.schema.json"));
+  const script = { timeoutSec: 30, steps: [{ id: "unit", argv: ["npm", "run", "test"] }], capture: ["head", "diffHash"] };
+  const doc = (node) => ({ schemaVersion: "v2", id: "s", nodes: [{ id: "check", ...node }] });
+  assert.equal(validate(doc({ script })), true, JSON.stringify(validate.errors));
+  for (const extra of [{ agent: "a" }, { prompt: "p" }, { model: "m" }, { timeout: 5 }, { executor: "codex" }]) assert.equal(validate(doc({ script, ...extra })), false, JSON.stringify(extra));
+  for (const bad of [{ ...script, timeoutSec: 0 }, { ...script, steps: [] }, { ...script, capture: ["nope"] }, { ...script, extra: 1 }]) {
+    assert.equal(validate(doc({ script: bad })), false, JSON.stringify(bad));
+  }
+});
+
+test("the v1 source config contract accepts policy.scripts and rejects relative PATH entries", async () => {
+  const validate = new Ajv2020({ strict: true }).compile(await json("../contracts/v1/flow-source-config.schema.json"));
+  const source = (scripts) => ({ schemaVersion: "v1", sources: [{ id: "s", mode: "git", path: "/flows", sync: { pull: "confirm", push: "manual" }, policy: { scripts } }] });
+  assert.equal(validate(source({ path: ["/usr/bin"], allow: [["npm", "run", "test"]] })), true, JSON.stringify(validate.errors));
+  assert.equal(validate(source({ path: ["bin"], allow: [["npm"]] })), false);
+  assert.equal(validate(source({ path: ["/usr/bin"] })), false);
+});

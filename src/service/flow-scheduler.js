@@ -49,8 +49,15 @@ function renderValue(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function promptOutputOf(receipt) {
+// Script output reaches agent prompts only as status/exitCode/failedStep/captures. failureTail is untrusted program text and stays in the receipt.
+function scriptPromptOutput(output) {
+  if (!output || typeof output !== "object" || Array.isArray(output)) return output;
+  return Object.fromEntries(["status", "exitCode", "failedStep", "captures"].filter((key) => Object.hasOwn(output, key)).map((key) => [key, output[key]]));
+}
+
+function promptOutputOf(receipt, flow) {
   const output = outputOf(receipt);
+  if ((flow?.nodes ?? []).find((node) => node.id === receipt.nodeId)?.script) return scriptPromptOutput(output);
   return output && typeof output === "object" && !Array.isArray(output)
     && typeof output.reportPath === "string" && typeof output.reportSha256 === "string"
     ? { ...output, reportAvailableOnRequest: true }
@@ -61,7 +68,7 @@ function renderPrompt(template, run, receipts, flow) {
   if (typeof template !== "string") return "";
   const context = (flow.nodes ?? []).flatMap((node) => {
     const receipt = receipts.get(node.id);
-    return receipt?.status === "completed" ? [`## ${node.id}`, renderValue(promptOutputOf(receipt))] : [];
+    return receipt?.status === "completed" ? [`## ${node.id}`, renderValue(promptOutputOf(receipt, flow))] : [];
   }).join("\n\n");
   const lastAnswer = [...receipts.values()].filter((receipt) => receipt.status === "completed")
     .sort((left, right) => String(left.recordedAt ?? "").localeCompare(String(right.recordedAt ?? "")) || left.nodeId.localeCompare(right.nodeId))
@@ -72,10 +79,10 @@ function renderPrompt(template, run, receipts, flow) {
   const reportProtocol = "\n\n### Full report protocol\nFor a substantial result, call flow_report_write with this runId and nodeId and the complete JSON report. Put the returned reportPath and reportSha256 in receipt.output with a concise summary (up to 4 KiB). Keep report-referenced receipt output up to 8 KiB. Use flow_report_read only when a prior summary is insufficient. Short results may stay inline.";
   return (template.replace(/\{\{\s*task\s*\}\}/g, task)
     .replace(/\{\{\s*context\s*\}\}/g, context)
-    .replace(/\{\{\s*lastAnswer\s*\}\}/g, lastAnswer ? renderValue(promptOutputOf(lastAnswer)) : "")
+    .replace(/\{\{\s*lastAnswer\s*\}\}/g, lastAnswer ? renderValue(promptOutputOf(lastAnswer, flow)) : "")
     .replace(/\{\{\s*step\.([a-z][a-z0-9_-]{0,62})\s*\}\}/g, (_match, nodeId) => {
       const receipt = receipts.get(nodeId);
-      return receipt ? renderValue(promptOutputOf(receipt)) : "";
+      return receipt ? renderValue(promptOutputOf(receipt, flow)) : "";
     })) + `\n\nRun ID: ${run.id}.` + reportProtocol;
 }
 
@@ -127,6 +134,15 @@ export function planFlowNext(flow, run, receiptList) {
     }
   }
 
+  // A script node that ran and exited non-zero blocks the run even when the flow declares no stopWhen.
+  for (const node of flow.nodes) {
+    const receipt = node.script ? receipts.get(node.id) : undefined;
+    if (receipt?.status === "completed" && receipt.output?.status === "fail") {
+      const details = { nodeId: node.id, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node." };
+      return { status: "blocked", reason: "STOP_RULE", nodeId: node.id, block: details };
+    }
+  }
+
   const skipped = [];
   let madeProgress = true;
   while (madeProgress) {
@@ -155,7 +171,13 @@ export function planFlowNext(flow, run, receiptList) {
     if (!readyNode(node, receipts).ready) return false;
     if (!node.when) return true;
     return evaluateCondition(node.when, receipts).matches;
-  }).map((node) => ({
+  }).map((node) => node.script ? {
+    id: node.id,
+    title: node.title ?? node.id,
+    kind: "script",
+    dependsOn: dependenciesOf(node),
+    ...(node.output ? { output: node.output } : {})
+  } : ({
     ...(skillWarningsFor(node, run) ? { skillWarnings: skillWarningsFor(node, run) } : {}),
     id: node.id,
     title: node.title ?? node.id,

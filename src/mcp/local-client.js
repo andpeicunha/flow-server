@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { FlowError } from "../core/errors.js";
+import { SCRIPT_REQUEST_BUDGET_MS, postLong } from "../core/local-http.js";
 
 function localEndpoint(value) {
   const endpoint = new URL(value);
@@ -11,12 +12,13 @@ function localEndpoint(value) {
 }
 
 export class LocalFlowClient {
-  constructor({ stateDir, fs = { readFile }, fetchImpl = fetch, idempotencyKey = () => `mcp-${randomUUID()}` } = {}) {
+  constructor({ stateDir, fs = { readFile }, fetchImpl = fetch, idempotencyKey = () => `mcp-${randomUUID()}`, scriptTimeoutMs = SCRIPT_REQUEST_BUDGET_MS } = {}) {
     if (!stateDir) throw new TypeError("stateDir is required.");
     this.stateDir = stateDir;
     this.fs = fs;
     this.fetch = fetchImpl;
     this.idempotencyKey = idempotencyKey;
+    this.scriptTimeoutMs = scriptTimeoutMs;
   }
 
   async connection() {
@@ -50,6 +52,20 @@ export class LocalFlowClient {
     return result;
   }
 
+  // Script nodes can run for the sum of their step timeouts, far beyond fetch's default headers timeout, so this route uses node:http with its own budget.
+  async runScript(runId, nodeId) {
+    const connection = await this.connection();
+    let response;
+    try {
+      response = await postLong(`${connection.endpoint}/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/script`, {
+        headers: { "content-type": "application/json", "x-flow-local-token": connection.token, "idempotency-key": this.idempotencyKey() }, body: {}, timeoutMs: this.scriptTimeoutMs
+      });
+    } catch {
+      throw new FlowError("MCP_SERVICE_UNAVAILABLE", "flow-service did not answer the script request. Inspect the run before retrying; the script may still be running.");
+    }
+    if (!response.ok) throw new FlowError(response.json?.error?.code || "MCP_SERVICE_ERROR", response.json?.error?.message || `flow-service returned ${response.status}.`);
+    return response.json;
+  }
   list(profileId) { return this.request(`/v1/flows${profileId ? `?profileId=${encodeURIComponent(profileId)}` : ""}`); }
   selectFlow(selection) { return this.request("/v1/flow-selection", { method: "POST", mutate: true, body: selection }); }
   inspect(runId) { return this.request(`/v1/runs/${encodeURIComponent(runId)}`); }

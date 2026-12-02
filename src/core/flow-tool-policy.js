@@ -1,4 +1,5 @@
 import { FlowError } from "./errors.js";
+import { assertScriptArgv, validScriptPolicy } from "./script-policy.js";
 
 const namePattern = /^[A-Za-z0-9._:/-]{1,128}$/;
 const rulePattern = /^!?[A-Za-z0-9._:/*-]{1,128}$/;
@@ -7,7 +8,8 @@ export const validToolName = (name) => typeof name === "string" && namePattern.t
 
 export function validToolPolicy(policy) {
   if (policy === undefined) return true;
-  if (!object(policy) || Object.keys(policy).some((key) => !["skills", "mcps", "mcpRegistrations"].includes(key))) return false;
+  if (!object(policy) || Object.keys(policy).some((key) => !["skills", "mcps", "mcpRegistrations", "scripts"].includes(key))) return false;
+  if (policy.scripts !== undefined && !validScriptPolicy(policy.scripts)) return false;
   for (const type of ["skills", "mcps"]) {
     const rules = policy[type];
     if (rules === undefined) continue;
@@ -43,4 +45,13 @@ export function validateFlowToolPolicy(source, flow, runtime) {
       for (const runtimeName of runtimes) check("mcps", registrationFor(policy, mcp, runtimeName), runtimeName);
     }
   }
+}
+
+// Script nodes need an explicit per-source policy.scripts; every step argv must pass it (checked at run start, no spawn).
+export function validateFlowScriptPolicy(source, flow) {
+  const scriptNodes = flow.nodes.filter((node) => node.script);
+  if (!scriptNodes.length) return;
+  const scripts = source?.policy?.scripts;
+  if (!scripts) throw new FlowError("FLOW_SCRIPT_POLICY_REQUIRED", `Source ${source?.id ?? "unknown"} must configure policy.scripts to run flow ${flow.id} script nodes.`);
+  for (const node of scriptNodes) for (const step of node.script.steps) assertScriptArgv(step.argv, scripts);
 }

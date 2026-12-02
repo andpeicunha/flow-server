@@ -61,6 +61,9 @@
       "get": { "operationId": "getAudit", "parameters": [{ "$ref": "#/components/parameters/RunPathId" }], "responses": { "200": { "$ref": "#/components/responses/Audit" }, "404": { "$ref": "#/components/responses/Error" } } },
       "post": { "operationId": "auditRun", "parameters": [{ "$ref": "#/components/parameters/RunPathId" }, { "$ref": "#/components/parameters/LocalToken" }, { "$ref": "#/components/parameters/IdempotencyKey" }], "responses": { "200": { "$ref": "#/components/responses/Audit" }, "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" } } }
     },
+    "/v1/runs/{id}/nodes/{nodeId}/script": {
+      "post": { "operationId": "runScriptNode", "description": "Runs a script node from the flow pinned at run start. The body must be empty; commands are never accepted from the request. Synchronous: returns after the script ends. Replaying an Idempotency-Key does not re-execute. A crash of the service during the script can cause a re-execution on retry (at-least-once).", "parameters": [{ "$ref": "#/components/parameters/RunPathId" }, { "name": "nodeId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,62}$" } }, { "$ref": "#/components/parameters/LocalToken" }, { "$ref": "#/components/parameters/IdempotencyKey" }], "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false, "maxProperties": 0 } } } }, "responses": { "200": { "description": "Compact run ack plus script.status (pass or fail) or script.code for timeouts and infrastructure failures" }, "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" } } }
+    },
     "/v1/reviews": {
       "post": {
         "operationId": "reviewFlow",

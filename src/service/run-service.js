@@ -6,6 +6,7 @@ import { fingerprintWorkspace } from "../core/workspace-context.js";
 import { validateOutput } from "../core/output-schema.js";
 import { hashSkillFile, locateSkill, resolveFlowSkills, skillMissingError } from "../core/skill-resolver.js";
 import { evaluateCondition, planFlowNext } from "./flow-scheduler.js";
+import { ScriptRunner } from "./script-runner.js";
 
 // Compact acknowledgement for flow_checkpoint and flow_continue (flow_switch_runtime keeps its full response). Full state stays in flow_inspect/flow_audit.
 const ackRun = (run, { nodeId, attempt, next } = {}) => ({
@@ -18,7 +19,7 @@ const ackRun = (run, { nodeId, attempt, next } = {}) => ({
 });
 const ackNext = (run, nodeId, next) => ackRun(run, { nodeId, attempt: next.find((item) => item.id === nodeId)?.attempt, next });
 
-const publicRun = ({ workspace, flowDefinition, fallbackExecutions, executionProfileSnapshot, retry, ...run }) => run;
+const publicRun = ({ workspace, flowDefinition, fallbackExecutions, executionProfileSnapshot, retry, scriptPolicy, ...run }) => run;
 
 function predecessorsOf(flow, nodeId) {
   const byId = new Map(flow.nodes.map((node) => [node.id, node]));
@@ -45,13 +46,15 @@ function retryModelFor(node, run) {
 }
 
 export class RunService {
-  constructor({ stateStore, flowResolver, now = () => new Date().toISOString(), createId = () => `run_${randomUUID()}`, getWorkspaceFingerprint = fingerprintWorkspace } = {}) {
+  constructor({ stateStore, flowResolver, now = () => new Date().toISOString(), createId = () => `run_${randomUUID()}`, getWorkspaceFingerprint = fingerprintWorkspace, scriptRunner = new ScriptRunner() } = {}) {
     this.stateStore = stateStore;
     this.now = now;
     this.createId = createId;
     this.flowResolver = flowResolver;
     this.getWorkspaceFingerprint = getWorkspaceFingerprint;
     this.runLocks = new Map();
+    this.scriptRunner = scriptRunner;
+    this.scriptsInFlight = new Set();
   }
 
   async lockRun(id, operation) {
@@ -174,6 +177,7 @@ export class RunService {
     catch { workspaceFingerprint = undefined; }
     if (reuseFromRunId && !workspaceFingerprint) throw new FlowError("REUSE_CONTEXT_UNAVAILABLE", "The destination workspace revision and OpenSpec context could not be verified.");
     const flowDefinition = resolved.flowDefinition;
+    if (flowDefinition?.nodes?.some((node) => node.script) && !resolved.scriptPolicy) throw new FlowError("FLOW_SCRIPT_POLICY_REQUIRED", "This flow has script nodes but its source has no policy.scripts.");
     // Fail early and predictably: every Skill declared by every node (even nodes a condition may skip) must resolve before a run exists.
     let skillResolution;
     if (flowDefinition && Array.isArray(resolved.skillRoots)) {
@@ -196,6 +200,7 @@ export class RunService {
       ...(resolved.flowContentHash || flowContentHash ? { flowContentHash: resolved.flowContentHash ?? flowContentHash } : {}),
       ...(resolved.flowGitCommit || flowGitCommit ? { flowGitCommit: resolved.flowGitCommit ?? flowGitCommit } : {}),
       ...(resolved.flowDefinition ? { flowDefinition: resolved.flowDefinition } : {}),
+      ...(resolved.scriptPolicy ? { scriptPolicy: resolved.scriptPolicy } : {}),
       ...(skillResolution ? { skillResolution } : {}),
       ...(resolved.executionProfileId ? { executionProfileId: resolved.executionProfileId, executionProfileSnapshot: resolved.executionProfileSnapshot,
         availableExecutionProfiles: resolved.availableExecutionProfiles, nodeExecutions: {} } : {}),
@@ -336,6 +341,7 @@ export class RunService {
 
   async switchNodeUnlocked(id, { nodeId, executionProfileId, reason, workspace, worktreeReview, reviewedPredecessors } = {}) {
     const run = await this.stateStore.readRun(id);
+    if (run.flowDefinition?.nodes?.find((item) => item.id === nodeId)?.script) throw new FlowError("SCRIPT_NODE_NO_RUNTIME", "Script nodes have no runtime to switch.");
     if (executionProfileId) return this.switchExecutionProfileUnlocked(run, { nodeId, executionProfileId, reason, workspace, worktreeReview, reviewedPredecessors });
     if (!run.fallbackExecutions?.[nodeId]) {
       const candidates = run.executionProfileSnapshot ? (run.availableExecutionProfiles ?? []).filter(({ id }) => id !== run.executionProfileId)
@@ -511,7 +517,10 @@ export class RunService {
     const planned = planFlowNext(run.flowDefinition, run, receipts);
     if (planned.status === "blocked") throw new FlowError("BLOCK_NOT_RESOLVED", `The flow is still blocked: ${planned.reason}.`);
     if (planned.status === "stopped") throw new FlowError("RUN_STOP_RULE", "A stop rule applies. Inspect the run before continuing.");
-    if (run.block.nodeId && planned.status === "ready" && !planned.nodes.some((node) => node.id === run.block.nodeId)) {
+    // A script node that passed after flow_block already has its receipt: continuing only unblocks the run.
+    const blockedReceipt = receipts.find((item) => item.nodeId === run.block.nodeId);
+    const latePass = run.flowDefinition.nodes.find((item) => item.id === run.block.nodeId)?.script && blockedReceipt?.status === "completed" && blockedReceipt.output?.status === "pass";
+    if (run.block.nodeId && !latePass && planned.status === "ready" && !planned.nodes.some((node) => node.id === run.block.nodeId)) {
       throw new FlowError("BLOCK_NODE_NOT_READY", "The pending node is not ready. Inspect its dependencies before continuing.");
     }
     const blockedNodeId = run.block.nodeId;
@@ -551,6 +560,7 @@ export class RunService {
   readyNodesWithAttempt(nodes, run) {
     return nodes.map((node) => {
       const selected = run.nodeExecutions?.[node.id];
+      if (node.kind === "script") return { ...node, ...(run.retry?.nodeId === node.id ? { attempt: run.retry.attempt } : selected ? { attempt: selected.attempt } : {}) };
       const result = selected ? { ...node, runtime: selected.runtime, executor: selected.runtime, model: selected.model,
         effort: selected.effort, attempt: selected.attempt } : node;
       if (run.retry?.nodeId !== node.id) return result;
@@ -591,6 +601,8 @@ export class RunService {
     if (receipt.runId !== id) throw new FlowError("INVALID_RECEIPT", "Receipt runId does not match the target run.");
     if (receipt.reusedFrom !== undefined) throw new FlowError("INVALID_RECEIPT", "Only flow-server may create a reused receipt.");
     if (receipt.serverTiming !== undefined) throw new FlowError("INVALID_RECEIPT", "serverTiming is recorded by flow-server only.");
+    if (run.flowDefinition?.nodes?.find((item) => item.id === receipt.nodeId)?.script) throw new FlowError("SCRIPT_NODE_CHECKPOINT_FORBIDDEN", "Script nodes are run by flow-server (flow_run_script); agents cannot checkpoint them.");
+    if (receipt.validation !== undefined) throw new FlowError("INVALID_RECEIPT", "Deterministic validation is recorded by flow-server only.");
     if (run.retry && (receipt.nodeId !== run.retry.nodeId || receipt.attempt !== run.retry.attempt)) {
       throw new FlowError("RETRY_ATTEMPT_REQUIRED", "Checkpoint the pending retry node with its required attempt number first.");
     }
@@ -644,6 +656,78 @@ export class RunService {
     }
     if (receipt.status === "failed" || hadRetry) await this.stateStore.writeRun(run);
     return ackRun(run, { nodeId: receipt.nodeId, attempt: receipt.attempt ?? selectedExecution?.attempt });
+  }
+
+  // Runs a pinned script node. The run lock is held only for validation and for recording, never while the process runs.
+  async runScript(id, nodeId) {
+    const key = `${id}:${nodeId}`;
+    const prepared = await this.lockRun(id, async () => {
+      const run = await this.stateStore.readRun(id).catch((error) => {
+        if (error.code === "ENOENT") throw new FlowError("RUN_NOT_FOUND", "The requested run does not exist.");
+        throw error;
+      });
+      if (run.status !== "running") throw new FlowError("RUN_NOT_ACTIVE", "A script node can run only while its run is running.");
+      const node = run.flowDefinition?.nodes?.find((item) => item.id === nodeId);
+      if (!node) throw new FlowError("NODE_NOT_FOUND", "The node is not in the pinned flow definition.");
+      if (!node.script) throw new FlowError("NODE_NOT_SCRIPT", "This node is not a script node.");
+      if (this.scriptsInFlight.has(key)) throw new FlowError("SCRIPT_BUSY", "This script node is already running.");
+      const planned = await this.planNextForRun(run);
+      if (planned.result.status !== "ready" || !planned.result.nodes.some((item) => item.id === nodeId)) {
+        throw new FlowError("NODE_NOT_READY", "The node is not ready under the pinned flow dependencies, conditions, and stop rules.");
+      }
+      const selected = run.nodeExecutions?.[nodeId];
+      if (run.fallbackExecutions && !selected) throw new FlowError("NODE_EXECUTION_NOT_SELECTED", "Call flow_next to record the node execution before running the script.");
+      if (!run.scriptPolicy) throw new FlowError("FLOW_SCRIPT_POLICY_REQUIRED", "This run has no pinned policy.scripts.");
+      this.scriptsInFlight.add(key);
+      return { script: structuredClone(node.script), workspace: run.workspace, policy: structuredClone(run.scriptPolicy),
+        attempt: run.retry?.nodeId === nodeId ? run.retry.attempt : selected?.attempt ?? 1, runtime: selected?.runtime ?? run.runtime };
+    });
+    try {
+      const result = await this.scriptRunner.run({ script: prepared.script, workspace: prepared.workspace, policy: prepared.policy });
+      return await this.lockRun(id, () => this.recordScriptResult(id, nodeId, prepared, result));
+    } finally {
+      this.scriptsInFlight.delete(key);
+    }
+  }
+
+  async recordScriptResult(id, nodeId, { attempt, runtime }, result) {
+    const run = await this.stateStore.readRun(id);
+    const runMoved = run.status !== "running"; // e.g. flow_block, pause or stop arrived while the script ran
+    if ((await this.stateStore.listReceipts(id)).some((item) => item.nodeId === nodeId && (item.attempt ?? 1) === attempt)) throw new FlowError("NODE_NOT_READY", "The node already has a receipt for this attempt.");
+    const completed = result.outcome === "completed";
+    const passed = completed && result.output.status === "pass";
+    const notRun = !completed && ["SCRIPT_SPAWN_FAILED", "SCRIPT_WORKSPACE_MISSING"].includes(result.code);
+    const receipt = {
+      schemaVersion: "v1", runId: id, nodeId, status: completed ? "completed" : "failed", recordedAt: this.now(), attempt, runtime,
+      durationMs: Math.min(result.durationMs, 604800000),
+      validation: { mode: "deterministic", result: passed ? "passed" : notRun ? "not-run" : "failed" },
+      summary: completed ? `Script ${result.output.status} (exit ${result.output.exitCode})` : `${result.code}: ${result.message}`,
+      output: completed ? result.output : { code: result.code, ...result.output }
+    };
+    this.validateReceiptEvidence(receipt);
+    const serverTiming = await this.serverTimingFor(id, nodeId, attempt);
+    await this.stateStore.writeReceipt({ ...receipt, serverTiming });
+    if (runMoved) {
+      // Keep the evidence but do not reopen or advance the run; a blocked run on this node takes the script outcome as its block reason.
+      if (run.status === "blocked" && run.block?.nodeId === nodeId && !passed) {
+        run.block = completed ? { reason: "STOP_RULE", nodeId, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node.", recordedAt: this.now() }
+          : { reason: "NODE_FAILED", nodeId, recordedAt: this.now(), details: receipt.summary.slice(0, 2000) };
+        await this.stateStore.writeRun(run);
+      }
+      const moved = completed ? { status: result.output.status, exitCode: result.output.exitCode } : { code: result.code };
+      return { ...ackRun(run, { nodeId, attempt }), script: moved, recorded: true, runStatusChanged: true };
+    }
+    delete run.retry;
+    if (!completed) {
+      run.status = transitionRun(run.status, "block");
+      run.block = { reason: "NODE_FAILED", nodeId, recordedAt: this.now(), details: receipt.summary.slice(0, 2000) };
+    } else if (!passed) {
+      run.status = transitionRun(run.status, "block");
+      run.block = { reason: "STOP_RULE", nodeId, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node.", recordedAt: this.now() };
+    }
+    await this.stateStore.writeRun(run);
+    const summary = completed ? { status: result.output.status, exitCode: result.output.exitCode, ...(result.output.failedStep ? { failedStep: result.output.failedStep } : {}) } : { code: result.code };
+    return { ...ackRun(run, { nodeId, attempt }), script: summary };
   }
 
   validateReceiptEvidence(receipt) {

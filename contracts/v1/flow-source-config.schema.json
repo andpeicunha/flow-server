@@ -35,6 +35,13 @@
             "type": "object", "additionalProperties": false,
             "properties": {
               "skills": { "$ref": "#/$defs/rules" }, "mcps": { "$ref": "#/$defs/rules" },
+              "scripts": {
+                "type": "object", "additionalProperties": false, "required": ["path", "allow"],
+                "properties": {
+                  "path": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^/[^:]*$" } },
+                  "allow": { "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true, "items": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 256 } } }
+                }
+              },
               "mcpRegistrations": { "type": "object", "maxProperties": 64, "propertyNames": { "$ref": "#/$defs/name" }, "additionalProperties": { "type": "object", "additionalProperties": false, "properties": { "codex": { "$ref": "#/$defs/name" }, "claude": { "$ref": "#/$defs/name" } } } }
             }
           },

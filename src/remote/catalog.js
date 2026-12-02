@@ -59,6 +59,13 @@ function safeCounterMap(value) {
   return Object.freeze({ ...value });
 }
 
+// Script nodes execute local commands under a per-source policy; a remote catalog has no such policy, so it never carries them.
+function assertNoScriptNodes(definition) {
+  if (Array.isArray(definition?.nodes) && definition.nodes.some((node) => node && typeof node === "object" && Object.hasOwn(node, "script"))) {
+    fail("REMOTE_SCRIPT_NODE_UNSUPPORTED", "Remote flow releases cannot contain script nodes.");
+  }
+}
+
 function releaseKey(flowId, version) {
   return `${flowId}@${version}`;
 }
@@ -139,6 +146,7 @@ export class RemoteFlowCatalog {
     }
     if (title.length > 160 || summary.length > 500 || tags.some((tag) => typeof tag !== "string" || !identifierPattern.test(tag))) fail("REMOTE_RELEASE_INVALID", "The release metadata is invalid.");
     assertObject(definition, "REMOTE_RELEASE_INVALID", "The flow definition is invalid.");
+    assertNoScriptNodes(definition);
     const key = releaseKey(flowId, version);
     if (this.releases.has(key)) fail("REMOTE_RELEASE_EXISTS", "This release already exists.");
     const item = Object.freeze({ flowId, version, title, summary, tags: Object.freeze([...tags]), definition: Object.freeze(structuredClone(definition)), contentHash: contentHash(definition) });
@@ -238,6 +246,7 @@ export class RemoteFlowCatalog {
   }
 
   hydrate(document) {
+    for (const release of this.releases.values()) assertNoScriptNodes(release.definition);
     if (document === undefined) return;
     assertExactKeys(document, new Set(["version", "evidence", "analyses", "proposals"]), "REMOTE_CATALOG_STATE_INVALID", "The stored state is invalid.");
     if (document.version !== stateVersion || !Array.isArray(document.evidence) || !Array.isArray(document.analyses) || !Array.isArray(document.proposals)) {

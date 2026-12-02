@@ -169,3 +169,16 @@ test("remote HTTP transport accepts only authenticated non-browser MCP requests"
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("remote catalog rejects releases with script nodes on add and when hydrating state", () => {
+  const scripted = (nodes) => ({ flowId: "scripted", version: "1.0.0", title: "S", summary: "S", tags: ["s"], approved: true, definition: { schemaVersion: "v2", nodes } });
+  const script = { timeoutSec: 5, steps: [{ id: "a", argv: ["npm", "run", "test"] }] };
+  assert.throws(() => new RemoteFlowCatalog({ releases: [scripted([{ id: "check", script }])] }), (error) => error.code === "REMOTE_SCRIPT_NODE_UNSUPPORTED");
+  assert.throws(() => new RemoteFlowCatalog({ releases: [scripted([{ id: "ok" }, { id: "check", script }])] }), (error) => error.code === "REMOTE_SCRIPT_NODE_UNSUPPORTED");
+  const catalog = fixture();
+  assert.throws(() => catalog.addRelease(scripted([{ id: "check", script: {} }])), (error) => error.code === "REMOTE_SCRIPT_NODE_UNSUPPORTED");
+  assert.equal(catalog.addRelease(scripted([{ id: "plain" }])).flowId, "scripted");
+  const smuggled = fixture();
+  smuggled.releases.set("evil@1.0.0", { flowId: "evil", version: "1.0.0", definition: { nodes: [{ id: "x", script }] } });
+  assert.throws(() => smuggled.hydrate({ version: 1, evidence: [], analyses: [], proposals: [] }), (error) => error.code === "REMOTE_SCRIPT_NODE_UNSUPPORTED");
+});

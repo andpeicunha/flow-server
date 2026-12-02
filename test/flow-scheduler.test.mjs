@@ -183,3 +183,31 @@ test("run audit reports incomplete evidence and accepts scheduler-skipped nodes"
   receipts.set("optional", { nodeId: "optional", status: "skipped" });
   assert.deepEqual(await service.audit("run_test"), { schemaVersion: "v1", runId: "run_test", result: "passed", findings: [] });
 });
+
+test("script nodes are scheduled as kind script without agent, prompt, argv or steps", () => {
+  const scripted = { schemaVersion: "v2", id: "sf", nodes: [
+    { id: "check", script: { timeoutSec: 10, steps: [{ id: "unit", argv: ["npm", "run", "test"] }] } },
+    { id: "agentic", after: ["check"], agent: "builder", prompt: "go" }
+  ] };
+  const result = planFlowNext(scripted, { task: "t" }, []);
+  assert.equal(result.status, "ready");
+  assert.deepEqual(result.nodes.map(({ id, kind }) => [id, kind]), [["check", "script"]]);
+  for (const key of ["agent", "prompt", "model", "script", "argv", "steps", "skills", "mcps"]) assert.equal(Object.hasOwn(result.nodes[0], key), false, key);
+  assert.ok(!JSON.stringify(result).includes("npm"));
+  const after = planFlowNext(scripted, { task: "t" }, [{ ...completed("check", { status: "pass", exitCode: 0 }) }]);
+  assert.equal(after.nodes[0].kind, undefined);
+  assert.equal(after.nodes[0].agent, "builder");
+});
+
+test("a completed script receipt with output.status fail blocks implicitly; pass does not; explicit stopWhen still wins", () => {
+  const nodes = [{ id: "check", script: { timeoutSec: 10, steps: [{ id: "unit", argv: ["unit"] }] } }, { id: "next", after: ["check"] }];
+  const base = { schemaVersion: "v2", id: "sf", nodes };
+  assert.deepEqual(planFlowNext(base, {}, [completed("check", { status: "fail", exitCode: 1 })]), {
+    status: "blocked", reason: "STOP_RULE", nodeId: "check", block: { nodeId: "check", status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node." }
+  });
+  assert.equal(planFlowNext(base, {}, [completed("check", { status: "pass", exitCode: 0 })]).status, "ready");
+  const withStop = { ...base, stopWhen: [{ step: "check", jsonPath: "status", equals: "fail", status: "needs_fix", next: "fix", mode: "stop" }] };
+  assert.equal(planFlowNext(withStop, {}, [completed("check", { status: "fail", exitCode: 1 })]).status, "stopped");
+  const agentFail = { ...base, nodes: [{ id: "check" }, { id: "next", after: ["check"] }] };
+  assert.equal(planFlowNext(agentFail, {}, [completed("check", { status: "fail" })]).status, "ready");
+});
