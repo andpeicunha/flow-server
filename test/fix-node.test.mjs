@@ -478,3 +478,41 @@ test("flows without fixNode keep done strict about stray receipts", async () => 
   assert.equal(planFlowNext(plain, {}, [receipt("a"), receipt("b")]).status, "done");
   assert.equal(planFlowNext(plain, {}, [receipt("a"), receipt("b"), receipt("ghost")]).status, "blocked");
 });
+
+const internalKeys = ["lastFix", "fixCycle", "fixAttempts"];
+const assertNoInternalState = (value, label) => {
+  const text = JSON.stringify(value);
+  for (const key of internalKeys) assert.equal(text.includes(`"${key}"`), false, `${label} leaks ${key}`);
+};
+
+test("internal fix-cycle state never appears in public responses, open or closed", withTemp(async ({ service, store }) => {
+  await verifyFails(service);
+  assertNoInternalState(await service.get(runId), "get before cycle");
+  const opened = await service.continueRun(runId, cont);
+  assertNoInternalState(opened, "continue (open cycle)");
+  const stored = await store.readRun(runId);
+  assert.ok(stored.fixCycle && stored.fixAttempts, "the open cycle is persisted internally");
+  assertNoInternalState(await service.get(runId), "get (open cycle)");
+  assertNoInternalState(await service.list({ flowId: "fix-flow" }), "list (open cycle)");
+  assertNoInternalState(await service.next(runId), "next (open cycle)");
+  const blocked = await service.block(runId, { nodeId: F, reason: "Provider rate limit.", reasonCode: "RATE_LIMIT" });
+  assertNoInternalState(blocked, "block (open cycle)");
+  assertNoInternalState(await service.continueRun(runId, cont), "continue after block");
+  assertNoInternalState(await service.checkpoint(runId, fixRc(1)), "checkpoint closing the cycle");
+  const closed = await store.readRun(runId);
+  assert.ok(closed.lastFix && closed.fixAttempts && !closed.fixCycle, "the closed cycle keeps lastFix internally");
+  assertNoInternalState(await service.get(runId), "get (closed cycle)");
+  assertNoInternalState(await service.list({ flowId: "fix-flow" }), "list (closed cycle)");
+  assertNoInternalState(await service.next(runId), "next (closed cycle)");
+  assertNoInternalState(await service.audit(runId), "audit (closed cycle)");
+}));
+
+test("in a flow with fixNode, done stays closed with a missing node even if an orphan receipt exists", async () => {
+  const { planFlowNext } = await import("../src/service/flow-scheduler.js");
+  const receipt = (nodeId) => ({ schemaVersion: "v1", runId, nodeId, status: "completed", recordedAt: now, output: { status: "pass" } });
+  const plan = planFlowNext(fixFlow(), {}, [receipt("build"), receipt(V), receipt("ghost")]);
+  assert.equal(plan.status, "ready");
+  assert.deepEqual(plan.nodes.map((node) => node.id), ["closeout"]);
+  const stray = planFlowNext(fixFlow(), {}, [receipt("build"), receipt(V), receipt("closeout"), receipt("ghost")]);
+  assert.notEqual(stray.status, "done");
+});
