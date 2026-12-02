@@ -96,8 +96,9 @@ function validateFixNodes(value, version, nodesById, ancestors) {
       fail(`Flow node ${node.id} has an invalid fixNode: v2 only, one existing non-script fix node, not itself, without fixNode or when, and not shared.`);
     }
     claimed.add(node.fixNode);
-    const fixAncestors = ancestors(target.id);
-    if (ancestors(node.id).has(target.id) || [...fixAncestors].some((id) => id === node.id ? false : ancestors(id).has(node.id))) fail(`Flow node ${node.id} fixNode creates a dependency cycle.`);
+    const verifyAncestors = ancestors(node.id);
+    if (verifyAncestors.has(target.id)) fail(`Flow node ${node.id} fixNode creates a dependency cycle: the verify depends on its fix node.`);
+    if ([...ancestors(target.id)].some((id) => id !== node.id && !verifyAncestors.has(id))) fail(`Flow node ${node.id} fixNode ${target.id} may only depend on the verify node or on ancestors of the verify node (a downstream or unrelated dependency would keep the fix from ever being ready).`);
   }
   for (const node of value.nodes) {
     const dependencies = node.after ?? node.dependsOn ?? [];

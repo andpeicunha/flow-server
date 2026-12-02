@@ -342,3 +342,139 @@ test("a run that never opened the fix node reviews as complete", withTemp(async 
   assert.equal(report.versions[0].runEvidence[0].completeness, "complete");
   assert.deepEqual(report.findings.filter((item) => item.code === "NODE_RECEIPT_MISSING"), []);
 }));
+
+// ---- Review follow-ups ----
+test("fixNode requires the fix dependencies to be the verify or its ancestors", () => {
+  invalid(doc([{ id: "build" }, { id: "side" }, { id: "independent_verify", after: ["build"], fixNode: "fix_findings" }, { id: "fix_findings", after: ["independent_verify", "side"] }]), "unrelated dependency");
+  invalid(doc([{ id: "build" }, { id: "independent_verify", after: ["build"], fixNode: "fix_findings" }, { id: "closeout", after: ["independent_verify"] }, { id: "fix_findings", after: ["closeout"] }]), "downstream dependency");
+  assert.doesNotThrow(() => validateFlowDocument(doc([{ id: "build" }, { id: "independent_verify", after: ["build"], fixNode: "fix_findings" }, { id: "fix_findings", after: ["independent_verify", "build"] }])));
+  assert.throws(() => validateFlowDocument(doc(edit("fix_findings", { after: ["closeout"] }))), /downstream|unrelated/);
+});
+
+test("the archived fix of cycle 1 keeps the decision of its own cycle", withTemp(async ({ service, store }) => {
+  await verifyFails(service);
+  await service.continueRun(runId, { ...cont, reason: "First review." });
+  await service.checkpoint(runId, fixRc(1));
+  await service.next(runId);
+  await verifyFails(service, 2, "m/cheap");
+  await service.continueRun(runId, { ...cont, reason: "Second review." });
+  await service.checkpoint(runId, fixRc(2));
+  const archived = await store.listArchivedReceipts(runId);
+  assert.equal(archived.find((item) => item.nodeId === F && item.attempt === 1).retryDecision.reason, "First review.");
+  assert.equal(archived.find((item) => item.nodeId === V && item.attempt === 2).retryDecision.reason, "Second review.");
+  const history = (await service.audit(runId)).retryHistory;
+  assert.equal(history.find((item) => item.nodeId === F && item.attempt === 1).reason, "First review.");
+}));
+
+test("the fix retry budget restarts every cycle while attempt numbers stay monotonic", async () => {
+  const flow = fixFlow({ retry: 6 });
+  const { directory, service, store } = await setup({ flow });
+  try {
+    for (const cycle of [1, 2, 3]) {
+      await verifyFails(service, cycle, cycle === 1 ? "m/strong" : "m/cheap");
+      await service.continueRun(runId, cont);
+      await service.checkpoint(runId, fixRc(cycle));
+      await service.next(runId);
+    }
+    await verifyFails(service, 4, "m/cheap");
+    const opened = await service.continueRun(runId, cont);
+    assert.deepEqual(opened.next.map((node) => [node.id, node.attempt]), [[F, 4]]);
+    await service.checkpoint(runId, fixRc(4, undefined, "failed"));
+    const retried = await service.continueRun(runId, cont);
+    assert.deepEqual(retried.next.map((node) => [node.id, node.attempt]), [[F, 5]]);
+    await service.checkpoint(runId, fixRc(5, undefined, "failed", "m/fixer-retry"));
+    await assert.rejects(service.continueRun(runId, cont), { code: "RETRY_LIMIT_REACHED" });
+    const approved = await service.continueRun(runId, { ...cont, userApproval: "One more fix try." });
+    assert.deepEqual(approved.next.map((node) => [node.id, node.attempt]), [[F, 6]]);
+    assert.deepEqual(await attempts(store), [`${F}:1`, `${F}:2`, `${F}:3`, `${F}:4`, `${F}:5`, `${V}:1`, `${V}:2`, `${V}:3`]);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("fix attempt numbers continue after a retried fix: failed 1, ok 2, next cycle is 3 with intact archives", withTemp(async ({ service, store }) => {
+  await verifyFails(service);
+  await service.continueRun(runId, cont);
+  await service.checkpoint(runId, fixRc(1, undefined, "failed"));
+  await service.continueRun(runId, cont);
+  await service.checkpoint(runId, fixRc(2, { status: "fixed" }, "completed", "m/fixer-retry"));
+  assert.deepEqual((await service.next(runId)).nodes.map((node) => [node.id, node.attempt]), [[V, 2]]);
+  await verifyFails(service, 2, "m/cheap");
+  const second = await service.continueRun(runId, { ...cont, reason: "Second cycle." });
+  assert.deepEqual(second.next.map((node) => [node.id, node.attempt]), [[F, 3]]);
+  await service.checkpoint(runId, fixRc(3));
+  assert.deepEqual(await attempts(store), [`${F}:1`, `${F}:2`, `${V}:1`, `${V}:2`]);
+  assert.deepEqual((await service.next(runId)).nodes.map((node) => [node.id, node.attempt]), [[V, 3]]);
+}));
+
+test("flow_block works during verify attempt 2 although the old FAIL receipt is still live", withTemp(async ({ service }) => {
+  await verifyFails(service);
+  await service.continueRun(runId, cont);
+  await service.checkpoint(runId, fixRc(1));
+  assert.deepEqual((await service.next(runId)).nodes.map((node) => [node.id, node.attempt]), [[V, 2]]);
+  await service.block(runId, { nodeId: V, reason: "Provider rate limit.", reasonCode: "RATE_LIMIT" });
+  const continued = await service.continueRun(runId, cont);
+  assert.deepEqual(continued.next.map((node) => [node.id, node.attempt]), [[V, 2]]);
+  await service.checkpoint(runId, verifyRc(2, "m/cheap", { status: "pass" }));
+}));
+
+test("audit of a passing run that never opened the fix node, with real stored receipts", withTemp(async ({ service }) => {
+  await service.checkpoint(runId, verifyRc(1, "m/strong", { status: "pass" }));
+  await service.checkpoint(runId, rc("closeout", "completed"));
+  assert.equal((await service.next(runId)).status, "done");
+  const audit = await service.audit(runId);
+  assert.equal(audit.result, "passed");
+  assert.deepEqual(audit.findings, []);
+}));
+
+for (const kind of ["runtime", "profile"]) for (const cycles of [1, 2]) {
+  test(`switch ${kind} with a pending fix (cycle ${cycles}${cycles === 2 ? ", stale fix receipt" : ""}) keeps the cycle in sync and converges`, async () => {
+    const flow = fixFlow();
+    const profile = (id) => ({ flowDefinition: flow, runtime: id, executionProfileId: id, executionProfileSnapshot: { id },
+      availableExecutionProfiles: [{ id: "claude", name: "Claude", runtime: "claude" }, { id: "codex", name: "Codex", runtime: "codex" }] });
+    const resolver = async ({ executionProfileId } = {}) => kind === "runtime"
+      ? { flowDefinition: flow, fallbackExecutions: { [F]: { runtime: "codex", model: "m/fixer-codex", retryModel: "m/fixer-codex-retry", effort: "medium" } } }
+      : profile(executionProfileId ?? "claude");
+    const directory = await mkdtemp(join(tmpdir(), "fix-switch-"));
+    const store = new FileStateStore(directory);
+    const service = new RunService({ stateStore: store, flowResolver: resolver, createId: () => runId, now: () => now });
+    const r = (nodeId, status, attempt, model, output, runtime = "claude") => ({ ...rc(nodeId, status, attempt, model, output), runtime, effort: "medium" });
+    try {
+      await service.create({ flowId: flow.id, profileId: "work", workspace: ws, runtime: "claude", ...(kind === "profile" ? { executionProfileId: "claude" } : {}), executionMode: "guided" });
+      await service.next(runId);
+      await service.checkpoint(runId, r("build", "completed"));
+      await service.next(runId);
+      await service.checkpoint(runId, r(V, "completed", 1, "m/strong", { status: "fail" }));
+      assert.equal((await service.next(runId)).reason, "STOP_RULE");
+      await service.continueRun(runId, cont);
+      if (cycles === 2) {
+        await service.checkpoint(runId, r(F, "completed", 1, "m/fixer", { status: "fixed" }));
+        await service.next(runId);
+        await service.checkpoint(runId, r(V, "completed", 2, "m/cheap", { status: "fail" }));
+        assert.equal((await service.next(runId)).reason, "STOP_RULE");
+        await service.continueRun(runId, cont);
+      }
+      const pendingAttempt = cycles;
+      await service.block(runId, { nodeId: F, reason: "Provider rate limit.", reasonCode: "RATE_LIMIT" });
+      const review = { nodeId: F, reason: "Switch provider.", workspace: ws, worktreeReview: "Checked the worktree.", reviewedPredecessors: true, ...(kind === "profile" ? { executionProfileId: "codex" } : {}) };
+      const switched = await service.switchNode(runId, review);
+      assert.deepEqual(switched.next.map((node) => [node.id, node.attempt]), [[F, pendingAttempt + 1]]);
+      const stored = await store.readRun(runId);
+      assert.equal(stored.fixCycle.fixAttempt, pendingAttempt + 1);
+      assert.equal(stored.fixAttempts[F], pendingAttempt + 1);
+      assert.deepEqual((await service.next(runId)).nodes.map((node) => [node.id, node.attempt]), [[F, pendingAttempt + 1]]);
+      const model = kind === "runtime" ? "m/fixer-codex" : "m/fixer";
+      await service.checkpoint(runId, r(F, "completed", pendingAttempt + 1, model, { status: "fixed" }, "codex"));
+      const after = await store.readRun(runId);
+      assert.equal(after.fixCycle, undefined);
+      assert.deepEqual([after.retry.nodeId, after.retry.attempt], [V, cycles + 1]);
+      assert.deepEqual((await service.next(runId)).nodes.map((node) => [node.id, node.attempt]), [[V, cycles + 1]]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+}
+
+test("flows without fixNode keep done strict about stray receipts", async () => {
+  const { planFlowNext } = await import("../src/service/flow-scheduler.js");
+  const plain = { id: "plain", nodes: [{ id: "a" }, { id: "b", after: ["a"] }] };
+  const receipt = (nodeId) => ({ schemaVersion: "v1", runId, nodeId, status: "completed", recordedAt: now });
+  assert.equal(planFlowNext(plain, {}, [receipt("a"), receipt("b")]).status, "done");
+  assert.equal(planFlowNext(plain, {}, [receipt("a"), receipt("b"), receipt("ghost")]).status, "blocked");
+});

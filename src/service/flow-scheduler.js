@@ -213,7 +213,7 @@ export function planFlowNext(flow, run, receiptList) {
     if (!node.when) return true;
     return evaluateCondition(node.when, receipts).matches;
   }).map(describeNode);
-  const result = { status: ready.length ? "ready" : flow.nodes.every((node) => fixIds.has(node.id) || receipts.has(node.id)) ? "done" : "blocked", nodes: ready, skipped: skipped.map(({ _node, ...receipt }) => receipt) };
+  const result = { status: ready.length ? "ready" : receipts.size - [...receipts.keys()].filter((id) => fixIds.has(id)).length === flow.nodes.length - fixIds.size ? "done" : "blocked", nodes: ready, skipped: skipped.map(({ _node, ...receipt }) => receipt) };
   if (result.status === "blocked") result.reason = "DEPENDENCIES_UNRESOLVED";
   return result;
 }
