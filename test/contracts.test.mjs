@@ -93,7 +93,8 @@ test("the v2 contract accepts fixNode and still rejects unknown node keys", asyn
   assert.equal(validate(doc({ fixNode: "fix" })), true, JSON.stringify(validate.errors));
   assert.equal(validate(doc({ fixNode: "Bad Id" })), false);
   assert.equal(validate(doc({ fixNode: "fix", fixNodes: "fix" })), false);
-  assert.equal(validate({ schemaVersion: "v2", id: "s", nodes: [{ id: "check", fixNode: "fix", script: { timeoutSec: 30, steps: [{ id: "unit", argv: ["npm", "run", "test"] }] } }] }), false);
+  assert.equal(validate({ schemaVersion: "v2", id: "s", nodes: [{ id: "check", fixNode: "fix", script: { timeoutSec: 30, steps: [{ id: "unit", argv: ["npm", "run", "test"] }] } }, { id: "fix" }] }), true);
+  assert.equal(validate({ schemaVersion: "v2", id: "s", nodes: [{ id: "check", fixNode: "Bad Id", script: { timeoutSec: 30, steps: [{ id: "unit", argv: ["npm", "run", "test"] }] } }] }), false);
 });
 
 test("the v1 source config contract accepts policy.scripts and rejects relative PATH entries", async () => {

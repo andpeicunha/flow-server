@@ -1,6 +1,6 @@
 import { FlowError } from "../core/errors.js";
 import { isRfc3339DateTime, rfc3339TimeValue } from "../core/date-time.js";
-import { evaluateCondition, fixNodeIds } from "./flow-scheduler.js";
+import { fixNodeIds, wasBlockedForRetry } from "./flow-scheduler.js";
 
 const flowIdPattern = /^[a-z][a-z0-9-]{0,62}$/;
 const profileIdPattern = /^[a-z][a-z0-9-]{0,62}$/;
@@ -100,8 +100,7 @@ export class RunReviewService {
       const fixIds = Array.isArray(run.flowDefinition?.nodes) ? fixNodeIds(run.flowDefinition) : new Set();
       const missingNodeIds = expected ? [...expected].filter((nodeId) => !actual.has(nodeId) && !fixIds.has(nodeId)).sort() : [];
       const unexpectedNodeIds = expected ? [...actual].filter((nodeId) => !expected.has(nodeId)).sort() : [];
-      const markedHistory = history.map((receipt) => ({ ...receipt, stopRuleBlocked: receipt.status === "completed" && (run.flowDefinition?.stopWhen ?? []).some((rule) =>
-        rule.mode === "block" && rule.step === receipt.nodeId && evaluateCondition(rule, new Map([[receipt.nodeId, receipt]])).matches === true) }));
+      const markedHistory = history.map((receipt) => ({ ...receipt, stopRuleBlocked: wasBlockedForRetry(run.flowDefinition, receipt) }));
       return { run, receipts, history: markedHistory, evidence: { runId: run.id, completeness: expected ? (missingNodeIds.length || unexpectedNodeIds.length ? "incomplete" : "complete") : "unknown", missingNodeIds, unexpectedNodeIds } };
     }));
     const groups = new Map();

@@ -5,7 +5,7 @@ import { isRfc3339DateTime } from "../core/date-time.js";
 import { fingerprintWorkspace } from "../core/workspace-context.js";
 import { validateOutput } from "../core/output-schema.js";
 import { hashSkillFile, locateSkill, resolveFlowSkills, skillMissingError } from "../core/skill-resolver.js";
-import { evaluateCondition, fixNodeIds, planFlowNext } from "./flow-scheduler.js";
+import { fixNodeIds, planFlowNext, wasBlockedForRetry } from "./flow-scheduler.js";
 import { ScriptRunner } from "./script-runner.js";
 
 // Compact acknowledgement for flow_checkpoint and flow_continue (flow_switch_runtime keeps its full response). Full state stays in flow_inspect/flow_audit.
@@ -18,6 +18,9 @@ const ackRun = (run, { nodeId, attempt, next } = {}) => ({
   ...(run.block ? { block: { reason: run.block.reason, ...(run.block.nodeId ? { nodeId: run.block.nodeId } : {}), ...(run.block.details ? { details: run.block.details } : {}) } } : {})
 });
 const ackNext = (run, nodeId, next) => ackRun(run, { nodeId, attempt: next.find((item) => item.id === nodeId)?.attempt, next });
+const scriptBlock = (receipt, recordedAt) => receipt.status === "completed"
+  ? { reason: "STOP_RULE", nodeId: receipt.nodeId, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node.", recordedAt }
+  : { reason: "NODE_FAILED", nodeId: receipt.nodeId, details: receipt.summary.slice(0, 2000), recordedAt };
 
 const publicRun = ({ workspace, flowDefinition, fallbackExecutions, executionProfileSnapshot, retry, scriptPolicy, fixCycle, fixAttempts, lastFix, ...run }) => run;
 
@@ -37,6 +40,7 @@ function predecessorsOf(flow, nodeId) {
 }
 
 const APPROVAL_MAX = 2000;
+const DEFAULT_RETRIES = 3;
 
 // The pending retry attempt swaps the node model for its retryModel (fallback runtime uses its own mapped retryModel).
 function retryModelFor(node, run) {
@@ -174,7 +178,7 @@ export class RunService {
 
   // Returns { userApproval, approvedAt } only when the limit is exceeded and a valid approval was given; throws on limit without approval.
   retryLimitDecision(node, attempt, userApproval) {
-    if (attempt <= (node.retry ?? 3)) return {};
+    if (attempt <= (node.retry ?? DEFAULT_RETRIES)) return {};
     if (userApproval === undefined || userApproval === null) throw new FlowError("RETRY_LIMIT_REACHED", "This node has reached its configured retry limit. Ask the user for explicit approval and pass it as userApproval to allow one more attempt.");
     if (typeof userApproval !== "string" || !userApproval.trim() || userApproval.length > APPROVAL_MAX) {
       throw new FlowError("INVALID_RETRY_APPROVAL", "userApproval must be the user's own non-empty approval text, up to 2000 characters.");
@@ -426,7 +430,7 @@ export class RunService {
     if (!current || current.runtime !== run.runtime) throw new FlowError("FALLBACK_SELECTION_CHANGED", "Inspect the selected node runtime before switching.");
     const node = run.flowDefinition.nodes.find((item) => item.id === nodeId);
     const attempt = run.fixCycle?.fixNodeId === nodeId ? run.fixCycle.fixAttempt : current.attempt ?? 1;
-    if (this.budgetAttempt(run, nodeId, attempt) > (node.retry ?? 3)) throw new FlowError("RETRY_LIMIT_REACHED", "This node has reached its configured retry limit.");
+    if (this.budgetAttempt(run, nodeId, attempt) > (node.retry ?? DEFAULT_RETRIES)) throw new FlowError("RETRY_LIMIT_REACHED", "This node has reached its configured retry limit.");
     const selected = { ...run.fallbackExecutions[nodeId], attempt: attempt + 1, selectedAt: this.now() };
     run.nodeExecutions[nodeId] = selected;
     this.bumpFixAttempt(run, nodeId, attempt + 1);
@@ -477,7 +481,7 @@ export class RunService {
       ? { runtime: run.runtime, model: node.model, effort: node.effort ?? node.variant ?? "medium", attempt: 1 } : undefined);
     if (!node || !oldSelection) throw new FlowError("FALLBACK_SELECTION_CHANGED", "Inspect the selected node execution before switching.");
     const attempt = run.fixCycle?.fixNodeId === nodeId ? run.fixCycle.fixAttempt : oldSelection.attempt ?? 1;
-    if (this.budgetAttempt(run, nodeId, attempt) > (node.retry ?? 3)) throw new FlowError("RETRY_LIMIT_REACHED", "This node has reached its configured retry limit.");
+    if (this.budgetAttempt(run, nodeId, attempt) > (node.retry ?? DEFAULT_RETRIES)) throw new FlowError("RETRY_LIMIT_REACHED", "This node has reached its configured retry limit.");
 
     const previousProfile = run.executionProfileSnapshot;
     run.flowDefinition = resolved.flowDefinition;
@@ -596,23 +600,28 @@ export class RunService {
     return ackNext(run, blockedNodeId, planned.status === "ready" ? this.readyNodesWithAttempt(planned.nodes, run) : []);
   }
 
-  // Opens the fix node after a failed verify. The verify FAIL receipt stays live (the fix prompt reads it) and is archived only when the fix completes.
-  async openFixCycle(run, { node, fixNode, attempt, receipts, predecessors, reason, worktreeReview, approval }) {
+  startFixCycle(run, { node, fixNode, attempt, receipts, decision }) {
     const fixAttempt = (run.fixAttempts?.[fixNode.id] ?? 0) + 1;
     if (fixAttempt > 100) throw new FlowError("RETRY_LIMIT_REACHED", "The fix node has reached the maximum number of attempts.");
-    const cycle = { verifyNodeId: node.id, fixNodeId: fixNode.id, verifyAttempt: attempt, fixAttempt, firstFixAttempt: fixAttempt, openedAt: this.now(),
-      decision: { reason, worktreeReview, reviewedNodeIds: predecessors, requestedAt: this.now(), ...approval } };
+    if (node.script && attempt >= 100) throw new FlowError("RETRY_LIMIT_REACHED", "The script node has reached the maximum number of attempts.");
+    const cycle = { verifyNodeId: node.id, fixNodeId: fixNode.id, verifyAttempt: attempt, fixAttempt, firstFixAttempt: fixAttempt, openedAt: this.now(), decision };
     const planned = planFlowNext(run.flowDefinition, { ...run, fixCycle: cycle }, this.effectiveReceipts({ fixCycle: cycle }, receipts));
     if (planned.status !== "ready" || !planned.nodes.some((item) => item.id === fixNode.id)) throw new FlowError("BLOCK_NOT_RESOLVED", "The fix node is not ready after reviewing its predecessors.");
     run.fixCycle = cycle;
     run.fixAttempts = { ...run.fixAttempts, [fixNode.id]: fixAttempt };
     if (run.nodeExecutions) run.nodeExecutions[fixNode.id] = { runtime: run.runtime, model: fixNode.model, effort: fixNode.effort ?? fixNode.variant ?? "medium", attempt: fixAttempt, selectedAt: this.now() };
+    return planned.nodes;
+  }
+
+  async openFixCycle(run, { node, fixNode, attempt, receipts, predecessors, reason, worktreeReview, approval }) {
+    const decision = { reason, worktreeReview, reviewedNodeIds: predecessors, requestedAt: this.now(), ...approval };
+    const next = this.startFixCycle(run, { node, fixNode, attempt, receipts, decision });
     run.blockHistory = [...(run.blockHistory ?? []), { ...run.block, resolution: reason, resolvedAt: this.now(), ...approval }];
     delete run.block;
     run.status = transitionRun(run.status, "continue");
     await this.stateStore.writeRun(run);
-    await this.recordDispatches(run, planned.nodes);
-    return ackNext(run, fixNode.id, this.readyNodesWithAttempt(planned.nodes, run));
+    await this.recordDispatches(run, next);
+    return ackNext(run, fixNode.id, this.readyNodesWithAttempt(next, run));
   }
 
   // Server-owned delivery time per (node, attempt), first record wins. Tolerates stores without dispatch support.
@@ -768,6 +777,7 @@ export class RunService {
       if (!node) throw new FlowError("NODE_NOT_FOUND", "The node is not in the pinned flow definition.");
       if (!node.script) throw new FlowError("NODE_NOT_SCRIPT", "This node is not a script node.");
       if (this.scriptsInFlight.has(key)) throw new FlowError("SCRIPT_BUSY", "This script node is already running.");
+      if (node.fixNode) await this.healFixCycle(run);
       const planned = await this.planNextForRun(run);
       if (planned.result.status !== "ready" || !planned.result.nodes.some((item) => item.id === nodeId)) {
         throw new FlowError("NODE_NOT_READY", "The node is not ready under the pinned flow dependencies, conditions, and stop rules.");
@@ -789,6 +799,7 @@ export class RunService {
 
   async recordScriptResult(id, nodeId, { attempt, runtime }, result) {
     const run = await this.stateStore.readRun(id);
+    const node = run.flowDefinition.nodes.find((item) => item.id === nodeId);
     const runMoved = run.status !== "running"; // e.g. flow_block, pause or stop arrived while the script ran
     if ((await this.stateStore.listReceipts(id)).some((item) => item.nodeId === nodeId && (item.attempt ?? 1) === attempt)) throw new FlowError("NODE_NOT_READY", "The node already has a receipt for this attempt.");
     const completed = result.outcome === "completed";
@@ -804,27 +815,92 @@ export class RunService {
     this.validateReceiptEvidence(receipt);
     const serverTiming = await this.serverTimingFor(id, nodeId, attempt);
     await this.stateStore.writeReceipt({ ...receipt, serverTiming });
+    const attemptRecorded = node.fixNode && this.finishScriptAttempt(run, node, attempt);
     if (runMoved) {
       // Keep the evidence but do not reopen or advance the run; a blocked run on this node takes the script outcome as its block reason.
       if (run.status === "blocked" && run.block?.nodeId === nodeId && !passed) {
-        run.block = completed ? { reason: "STOP_RULE", nodeId, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node.", recordedAt: this.now() }
-          : { reason: "NODE_FAILED", nodeId, recordedAt: this.now(), details: receipt.summary.slice(0, 2000) };
+        run.block = scriptBlock(receipt, this.now());
         await this.stateStore.writeRun(run);
-      }
+      } else if (attemptRecorded) await this.stateStore.writeRun(run);
       const moved = completed ? { status: result.output.status, exitCode: result.output.exitCode } : { code: result.code };
       return { ...ackRun(run, { nodeId, attempt }), script: moved, recorded: true, runStatusChanged: true };
     }
-    delete run.retry;
-    if (!completed) {
-      run.status = transitionRun(run.status, "block");
-      run.block = { reason: "NODE_FAILED", nodeId, recordedAt: this.now(), details: receipt.summary.slice(0, 2000) };
-    } else if (!passed) {
-      run.status = transitionRun(run.status, "block");
-      run.block = { reason: "STOP_RULE", nodeId, status: "script_failed", next: "Fix the cause, then call flow_continue to retry the script node.", recordedAt: this.now() };
+    if (!node.fixNode) delete run.retry;
+    if (!passed) {
+      if (completed && node.fixNode) {
+        if (!run.retry && !run.fixCycle) {
+          const receipts = this.effectiveReceipts(run, await this.stateStore.listReceipts(id));
+          this.applyScriptFixFailure(run, node, receipt, receipts);
+        }
+      } else {
+        run.status = transitionRun(run.status, "block");
+        run.block = scriptBlock(receipt, this.now());
+      }
     }
     await this.stateStore.writeRun(run);
     const summary = completed ? { status: result.output.status, exitCode: result.output.exitCode, ...(result.output.failedStep ? { failedStep: result.output.failedStep } : {}) } : { code: result.code };
     return { ...ackRun(run, { nodeId, attempt }), script: summary };
+  }
+
+  finishScriptAttempt(run, node, attempt) {
+    const retryFinished = run.retry?.nodeId === node.id && run.retry.attempt === attempt;
+    if (retryFinished) delete run.retry;
+    const selected = run.nodeExecutions?.[node.id];
+    if (!selected || selected.attempt === attempt) return retryFinished;
+    selected.attempt = attempt;
+    return true;
+  }
+
+  applyScriptFixFailure(run, node, receipt, receipts) {
+    const planned = planFlowNext(run.flowDefinition, run, receipts);
+    if (planned.status === "stopped") {
+      run.status = transitionRun(run.status, "stop");
+      run.stop = planned.stop;
+      return;
+    }
+    const attempt = receipt.attempt ?? 1;
+    const maxRetries = node.retry ?? DEFAULT_RETRIES;
+    const { failedStep, exitCode } = receipt.output;
+    const failure = `${node.id} failed at step ${failedStep} (exit ${exitCode})`;
+    const fixNode = run.flowDefinition.nodes.find((item) => item.id === node.fixNode);
+    const decision = { reason: `Automatic fix after ${failure}.`, reviewedNodeIds: predecessorsOf(run.flowDefinition, node.id), requestedAt: this.now() };
+    let details;
+    let limitReached = attempt > maxRetries;
+    if (limitReached) {
+      details = `The retry limit (${maxRetries}) was reached.`;
+    } else {
+      try {
+        this.startFixCycle(run, { node, fixNode, attempt, receipts, decision });
+        return;
+      } catch (error) {
+        if (error.code !== "RETRY_LIMIT_REACHED" && error.code !== "BLOCK_NOT_RESOLVED") throw error;
+        limitReached = error.code === "RETRY_LIMIT_REACHED";
+        details = error.message;
+      }
+    }
+    run.status = transitionRun(run.status, "block");
+    run.block = {
+      reason: "STOP_RULE", nodeId: node.id, status: limitReached ? "fix_limit_reached" : "script_failed",
+      details: `Script ${failure}. ${details}`,
+      next: limitReached ? "Inspect the failure and ask the user for approval before calling flow_continue." : "Inspect predecessors, then call flow_continue.",
+      recordedAt: this.now()
+    };
+  }
+
+  async recoverScriptFixResult(run, stored) {
+    const receipts = this.effectiveReceipts(run, stored);
+    const receipt = receipts.find((item) =>
+      (!run.retry || run.retry.nodeId === item.nodeId)
+      && (item.status === "failed" || item.output?.status === "fail")
+      && run.flowDefinition.nodes.some((node) => node.id === item.nodeId && node.script && node.fixNode));
+    if (!receipt) return;
+    const node = run.flowDefinition.nodes.find((item) => item.id === receipt.nodeId);
+    this.finishScriptAttempt(run, node, receipt.attempt ?? 1);
+    if (receipt.status === "failed") {
+      run.status = transitionRun(run.status, "block");
+      run.block = scriptBlock(receipt, this.now());
+    } else this.applyScriptFixFailure(run, node, receipt, receipts);
+    await this.stateStore.writeRun(run);
   }
 
   validateReceiptEvidence(receipt) {
@@ -905,6 +981,20 @@ export class RunService {
       if (error.code === "ENOENT") throw new FlowError("RUN_NOT_FOUND", "The requested run does not exist.");
       throw error;
     });
+    let stored;
+    if (run.status === "running") {
+      await this.healFixCycle(run);
+      const recoverScript = !run.fixCycle && run.flowDefinition?.nodes?.some((node) => node.script && node.fixNode);
+      if (run.retry || recoverScript) stored = await this.stateStore.listReceipts(id);
+      if (run.retry) {
+        const current = stored.find((item) => item.nodeId === run.retry.nodeId);
+        if (current && current.status !== "failed" && current.attempt === run.retry.attempt) {
+          delete run.retry;
+          await this.stateStore.writeRun(run);
+        }
+      }
+      if (recoverScript) await this.recoverScriptFixResult(run, stored);
+    }
     if (run.status === "completed") return { status: "done", nodes: [] };
     if (["stopped", "failed"].includes(run.status)) return { status: "blocked", reason: "RUN_TERMINAL", runStatus: run.status, ...(run.stop ? { stop: run.stop } : {}) };
     if (run.status === "paused") return { status: "blocked", reason: "RUN_PAUSED", runStatus: run.status };
@@ -920,16 +1010,8 @@ export class RunService {
       run = { ...run, status: transitionRun(run.status, "start") };
       await this.stateStore.writeRun(run);
     }
-    await this.healFixCycle(run);
-    if (run.retry) {
-      const current = (await this.stateStore.listReceipts(id)).find((item) => item.nodeId === run.retry.nodeId);
-      if (current && current.status !== "failed" && current.attempt === run.retry.attempt) {
-        delete run.retry;
-        await this.stateStore.writeRun(run);
-      }
-    }
     if (!run.flowDefinition?.nodes) throw new FlowError("FLOW_DEFINITION_NOT_FOUND", "This run has no pinned flow definition.");
-    const { result, skippedNodeIds } = await this.planNextForRun(run);
+    const { result, skippedNodeIds } = await this.planNextForRun(run, stored);
     if (result.status === "stopped") {
       run = { ...run, status: transitionRun(run.status, "stop") };
       run.stop = result.stop;
@@ -994,8 +1076,8 @@ export class RunService {
     return changed;
   }
 
-  async planNextForRun(run) {
-    const stored = this.effectiveReceipts(run, await this.stateStore.listReceipts(run.id));
+  async planNextForRun(run, storedReceipts) {
+    const stored = this.effectiveReceipts(run, storedReceipts ?? await this.stateStore.listReceipts(run.id));
     const receipts = run.retry && stored.some((item) => item.nodeId === run.retry.nodeId && item.attempt !== run.retry.attempt)
       ? stored.filter((item) => item.nodeId !== run.retry.nodeId) : stored;
     const planned = planFlowNext(run.flowDefinition, run, receipts);
@@ -1054,7 +1136,7 @@ export class RunService {
       ...(run.executionHistory?.length ? { executionHistory: run.executionHistory } : {}),
       ...(run.blockHistory?.length ? { blockHistory: run.blockHistory } : {}),
       ...(retryHistory.length ? { retryHistory: retryHistory.map((receipt) => ({ nodeId: receipt.nodeId, attempt: receipt.attempt ?? 1, status: receipt.status,
-        ...(receipt.status === "completed" && (run.flowDefinition?.stopWhen ?? []).some((rule) => rule.mode === "block" && rule.step === receipt.nodeId && evaluateCondition(rule, new Map([[receipt.nodeId, receipt]])).matches === true) ? { stopRuleBlocked: true } : {}),
+        ...(wasBlockedForRetry(run.flowDefinition, receipt) ? { stopRuleBlocked: true } : {}),
         recordedAt: receipt.recordedAt, ...(receipt.serverTiming ? { serverTiming: receipt.serverTiming } : {}), reason: receipt.retryDecision?.reason, reviewedNodeIds: receipt.retryDecision?.reviewedNodeIds,
         ...(receipt.retryDecision?.userApproval ? { userApproval: receipt.retryDecision.userApproval, approvedAt: receipt.retryDecision.approvedAt } : {}) })) } : {}) };
   }
