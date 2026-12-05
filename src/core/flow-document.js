@@ -11,7 +11,7 @@ const rootKeys = new Set(["schemaVersion", "id", "name", "title", "description",
 const nodeKeys = new Set(["id", "title", "after", "dependsOn", "agent", "role", "model", "retryModel", "effort", "variant", "executor", "skills", "mcps", "constraints", "prompt", "input", "output", "outputSchema", "when", "evidencePolicy", "timeout", "retry", "parallelSafe", "reusable", "skillToolSupport", "script", "fixNode"]);
 const stopKeys = new Set(["step", "jsonPath", "equals", "notEquals", "in", "notIn", "status", "next", "mode"]);
 const whenKeys = new Set(["step", "jsonPath", "equals", "notEquals", "in", "notIn"]);
-const scriptNodeKeys = new Set(["id", "title", "after", "dependsOn", "when", "retry", "parallelSafe", "output", "evidencePolicy", "script"]);
+const scriptNodeKeys = new Set(["id", "title", "after", "dependsOn", "when", "retry", "parallelSafe", "output", "evidencePolicy", "script", "fixNode"]);
 const captureKinds = new Set(["head", "diffHash", "untrackedHash"]);
 
 function validScript(script) {
